@@ -52,7 +52,7 @@ import { ghlAppointmentUrl } from '../_shared/ghlAttribution.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type, x-mg-signature',
+  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type, x-mg-signature, x-dashboard-token',
 };
 
 const GHL_BASE = 'https://services.leadconnectorhq.com';
