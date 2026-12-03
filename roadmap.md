@@ -32,3 +32,8 @@
 ## Open
 - Wan 3.0 and Seedance 2.5 need admin approval to be enabled for spending (only Seedance 2.0 is enabled).
 - First paid end-to-end render not yet run.
+
+## Huddle client walkthrough (requested Dec 3)
+- [ ] Turn each client's live discussion into tasks as you move through clients (waiting on: auto-create vs. approve)
+- [ ] "AI Summary of Client" card at the bottom of each client
+- [ ] Primary offer as the AI's source for offer confirmation, with a quick pitch-deck preview

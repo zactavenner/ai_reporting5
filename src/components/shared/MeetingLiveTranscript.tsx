@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { Mic, Users, RefreshCw, AudioLines } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { useMeetingLiveTranscript, type MeetingAudio } from '@/hooks/useMeetingLiveTranscript';
+import { useMeetingLiveTranscript, formatCaptionTime, type MeetingAudio } from '@/hooks/useMeetingLiveTranscript';
 
 export function MeetingLiveTranscript({ audio, meetingId }: { audio: MeetingAudio | null; meetingId?: string }) {
   const transcript = useMeetingLiveTranscript(audio, meetingId);
@@ -29,8 +29,10 @@ export function MeetingLiveTranscript({ audio, meetingId }: { audio: MeetingAudi
           </div>
         </div>
         <div ref={scroll} role="log" aria-live="polite" aria-relevant="additions text" className="h-20 overflow-y-auto break-words text-foreground leading-relaxed">
-          {transcript.lines.map((line, index) => <p key={index}>{line}</p>)}
-          {transcript.interim && <p className="text-muted-foreground">{transcript.interim}</p>}
+          {transcript.entries.map((entry, index) => (
+            <p key={index} className="flex gap-3"><time className="w-12 shrink-0 tabular-nums text-xs leading-relaxed text-muted-foreground">{formatCaptionTime(entry.at)}</time><span>{entry.text}</span></p>
+          ))}
+          {transcript.interim && <p className="flex gap-3 text-muted-foreground"><span className="w-12 shrink-0 text-xs">…</span><span>{transcript.interim}</span></p>}
           {!transcript.lines.length && !transcript.interim && <p className="text-muted-foreground">{transcript.listening ? 'Waiting for speech…' : 'No live captions yet.'}</p>}
         </div>
       </div>

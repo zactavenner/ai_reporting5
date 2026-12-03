@@ -1,6 +1,7 @@
+// @vitest-environment jsdom
 import { act, cleanup, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { useMeetingLiveTranscript, type MeetingAudio } from '@/hooks/useMeetingLiveTranscript';
+import { useMeetingLiveTranscript, formatCaptionTime, type MeetingAudio } from '@/hooks/useMeetingLiveTranscript';
 
 class FakeRecognition {
   static instances: FakeRecognition[] = [];
@@ -138,5 +139,13 @@ describe('Live meeting transcription', () => {
     expect(result.current.error).toBe(true);
     expect(result.current.listening).toBe(false);
     expect(latest().abort).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('caption timestamps', () => {
+  it('formats elapsed time', () => {
+    expect(formatCaptionTime(0)).toBe('0:00');
+    expect(formatCaptionTime(65_400)).toBe('1:05');
+    expect(formatCaptionTime(3_725_000)).toBe('1:02:05');
   });
 });

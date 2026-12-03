@@ -34,7 +34,8 @@ export function supportsSpeechAudioTrack(userAgent: string) {
 }
 
 export function useMeetingLiveTranscript(audio: MeetingAudio | null, meetingId?: string) {
-  const [lines, setLines] = useState<string[]>([]);
+  const [entries, setEntries] = useState<{ text: string; at: number }[]>([]);
+  const startedAt = useRef<number | null>(null);
   const [interim, setInterim] = useState('');
   const [status, setStatus] = useState('Recording inactive');
   const [listening, setListening] = useState(false);
@@ -46,7 +47,7 @@ export function useMeetingLiveTranscript(audio: MeetingAudio | null, meetingId?:
   const [error, setError] = useState(false);
   const session = useRef(0);
 
-  useEffect(() => { setLines([]); setInterim(''); }, [meetingId]);
+  useEffect(() => { setEntries([]); setInterim(''); startedAt.current = null; }, [meetingId]);
 
   useEffect(() => {
     const micTracks = audio?.mic.getAudioTracks() || [];
@@ -138,6 +139,7 @@ export function useMeetingLiveTranscript(audio: MeetingAudio | null, meetingId?:
     recognition.onstart = () => {
       if (!current()) return;
       clearTimeout(connectionTimer);
+      if (startedAt.current === null) startedAt.current = Date.now();
       setListening(true); setError(false); setStatus('Listening');
     };
     recognition.onresult = event => {
@@ -150,7 +152,11 @@ export function useMeetingLiveTranscript(audio: MeetingAudio | null, meetingId?:
         const text = result[0].transcript.trim();
         if (text) (result.isFinal ? final : pending).push(text);
       }
-      if (final.length) setLines(previous => [...previous, ...final].slice(-50));
+      if (final.length) {
+        const now = Date.now();
+        const at = now - (startedAt.current ?? now);
+        setEntries(previous => [...previous, ...final.map(text => ({ text, at }))].slice(-50));
+      }
       setInterim(pending.join(' '));
     };
     recognition.onerror = event => {
@@ -183,6 +189,14 @@ export function useMeetingLiveTranscript(audio: MeetingAudio | null, meetingId?:
     };
   }, [audio, participantsConnected, meetingId, retry]);
 
-  return { lines, interim, status, listening, micSpeaking, micConnected, participantsSpeaking, participantsConnected, error,
+  return { lines: entries.map(entry => entry.text), entries, interim, status, listening, micSpeaking, micConnected, participantsSpeaking, participantsConnected, error,
     retry: () => setRetry(value => value + 1) };
+}
+
+/** Elapsed time since captions started, as m:ss (or h:mm:ss). */
+export function formatCaptionTime(ms: number) {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(total / 3600), m = Math.floor((total % 3600) / 60), sec = total % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return h ? `${h}:${pad(m)}:${pad(sec)}` : `${m}:${pad(sec)}`;
 }
