@@ -15,6 +15,8 @@ import { supabase } from '@/integrations/supabase/client';
 import { toast } from 'sonner';
 import { captureMicPlusSystemAudio, requestTabAudioStream } from '@/lib/huddle/captureAudio';
 import { AddCallAudioDialog } from '@/components/shared/AddCallAudioDialog';
+import { MeetingLiveTranscript } from '@/components/shared/MeetingLiveTranscript';
+import type { MeetingAudio } from '@/hooks/useMeetingLiveTranscript';
 
 function fmt(s: number) {
   const neg = s < 0;
@@ -52,6 +54,7 @@ export function HuddleRunner({ onFinish }: { onFinish?: () => void }) {
   const recordingMimeTypeRef = useRef('audio/webm');
   const [isRecording, setIsRecording] = useState(false);
   const [systemAudioOn, setSystemAudioOn] = useState(false);
+  const [liveAudio, setLiveAudio] = useState<MeetingAudio | null>(null);
   const [audioGuideOpen, setAudioGuideOpen] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [finalizing, setFinalizing] = useState(false);
@@ -122,6 +125,7 @@ export function HuddleRunner({ onFinish }: { onFinish?: () => void }) {
       rec.start(1000); // flush every 1s so late-cancel doesn't lose the tail
       mediaRecorderRef.current = rec;
       setIsRecording(true);
+      setLiveAudio({ stream: capture.stream, mic: capture.micStream, participants: null });
       toast.success('Recording started (mic). Use "Add system audio" to include call participants.', { duration: 6000 });
       return true;
     } catch (e: any) {
@@ -168,6 +172,7 @@ export function HuddleRunner({ onFinish }: { onFinish?: () => void }) {
         try { ctx.close(); } catch {}
       };
       streamRef.current = dest.stream;
+      setLiveAudio(previous => previous ? { ...previous, stream: dest.stream, participants: display } : null);
       setSystemAudioOn(true);
       toast.success('Call audio added — mic + participants are now recorded');
     } catch (e: any) {
@@ -178,6 +183,7 @@ export function HuddleRunner({ onFinish }: { onFinish?: () => void }) {
   };
 
   const stopAndUploadRecording = async (huddleId: string): Promise<string | null> => {
+    setLiveAudio(null);
     const rec = mediaRecorderRef.current;
     if (!rec) return null;
     return new Promise<string | null>((resolve) => {
@@ -370,6 +376,7 @@ export function HuddleRunner({ onFinish }: { onFinish?: () => void }) {
   const cancel = async () => {
     if (!huddle) return;
     if (!window.confirm('Cancel this huddle? Recording will be discarded.')) return;
+    setLiveAudio(null);
     const rec = mediaRecorderRef.current;
     if (rec && rec.state !== 'inactive') { try { rec.stop(); } catch {} }
     streamRef.current?.getTracks().forEach((t) => t.stop());
@@ -388,6 +395,7 @@ export function HuddleRunner({ onFinish }: { onFinish?: () => void }) {
   const restart = async () => {
     if (!huddle) return;
     if (!window.confirm('Restart this huddle? All attendance, ratings, commitments, wins, client reviews, recording and transcript for today will be permanently deleted.')) return;
+    setLiveAudio(null);
     try {
       const rec = mediaRecorderRef.current;
       if (rec && rec.state !== 'inactive') { try { rec.stop(); } catch {} }
@@ -531,7 +539,7 @@ export function HuddleRunner({ onFinish }: { onFinish?: () => void }) {
       </div>
 
       <div className="flex-1 flex min-h-0">
-        <main className="flex-1 overflow-y-auto px-4 md:px-8 pb-32">
+        <main className="flex-1 overflow-y-auto px-4 md:px-8 pb-72">
           {body}
         </main>
         <aside className="hidden xl:block w-80 border-l bg-muted/5 p-6 overflow-y-auto">
@@ -597,6 +605,7 @@ export function HuddleRunner({ onFinish }: { onFinish?: () => void }) {
         <Button size="lg" variant="ghost" onClick={restart} className="h-12 px-4 text-base text-muted-foreground hover:text-foreground" disabled={finalizing} title="Delete this huddle and start over">
           <RotateCcw className="w-5 h-5 mr-2" />Restart
         </Button>
+        <MeetingLiveTranscript audio={liveAudio} meetingId={huddle.id} />
       </footer>
       <AddCallAudioDialog open={audioGuideOpen} onOpenChange={setAudioGuideOpen} onRequest={addSystemAudio} />
     </div>

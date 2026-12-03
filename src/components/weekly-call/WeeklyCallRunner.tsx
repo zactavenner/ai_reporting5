@@ -13,6 +13,8 @@ import {
 import { WeeklyCallSettingsDrawer } from './WeeklyCallSettingsDrawer';
 import { captureMicPlusSystemAudio, requestTabAudioStream } from '@/lib/huddle/captureAudio';
 import { AddCallAudioDialog } from '@/components/shared/AddCallAudioDialog';
+import { MeetingLiveTranscript } from '@/components/shared/MeetingLiveTranscript';
+import type { MeetingAudio } from '@/hooks/useMeetingLiveTranscript';
 
 function fmt(s: number) {
   const neg = s < 0;
@@ -78,6 +80,7 @@ export function WeeklyCallRunner({ clientId, onFinish }: { clientId: string; onF
   const recordingMimeTypeRef = useRef('audio/webm');
   const [isRecording, setIsRecording] = useState(false);
   const [systemAudioOn, setSystemAudioOn] = useState(false);
+  const [liveAudio, setLiveAudio] = useState<MeetingAudio | null>(null);
   const [audioGuideOpen, setAudioGuideOpen] = useState(false);
   const [finalizing, setFinalizing] = useState(false);
   const [uploading, setUploading] = useState(false);
@@ -149,6 +152,7 @@ export function WeeklyCallRunner({ clientId, onFinish }: { clientId: string; onF
       rec.start(1000);
       mediaRecorderRef.current = rec;
       setIsRecording(true);
+      setLiveAudio({ stream: capture.stream, mic: capture.micStream, participants: null });
       setSystemAudioOn(false);
       toast.success('Recording started (mic). Use "Add call audio" to include Meet/Zoom participants.', { duration: 6000 });
       return true;
@@ -193,6 +197,7 @@ export function WeeklyCallRunner({ clientId, onFinish }: { clientId: string; onF
         try { ctx.close(); } catch {}
       };
       streamRef.current = dest.stream;
+      setLiveAudio(previous => previous ? { ...previous, stream: dest.stream, participants: display } : null);
       setSystemAudioOn(true);
       toast.success('Call audio added — mic + participants are now recorded');
     } catch (e: any) {
@@ -203,6 +208,7 @@ export function WeeklyCallRunner({ clientId, onFinish }: { clientId: string; onF
   };
 
   const stopAndUploadRecording = async (callId: string): Promise<string | null> => {
+    setLiveAudio(null);
     const rec = mediaRecorderRef.current;
     if (!rec) return null;
     return new Promise<string | null>((resolve) => {
@@ -339,6 +345,7 @@ export function WeeklyCallRunner({ clientId, onFinish }: { clientId: string; onF
   const cancel = async () => {
     if (!call || cancelling) return;
     if (!window.confirm('Cancel this call? Recording will be discarded and no transcript or tasks will be generated.')) return;
+    setLiveAudio(null);
     setCancelling(true);
     try {
       const rec = mediaRecorderRef.current;
@@ -366,6 +373,7 @@ export function WeeklyCallRunner({ clientId, onFinish }: { clientId: string; onF
   const restart = async () => {
     if (!call || cancelling) return;
     if (!window.confirm('Restart this call? Recording, transcript, attendance, ratings, and any drafted tasks for this call will be permanently deleted.')) return;
+    setLiveAudio(null);
     setCancelling(true);
     try {
       const rec = mediaRecorderRef.current;
@@ -507,6 +515,7 @@ export function WeeklyCallRunner({ clientId, onFinish }: { clientId: string; onF
         <Button variant="ghost" onClick={restart} className="text-muted-foreground hover:text-foreground" disabled={finalizing || cancelling} title="Delete this call and start over">
           <RotateCcw className="w-4 h-4 mr-2" />Restart
         </Button>
+        <MeetingLiveTranscript audio={liveAudio} meetingId={call.id} />
       </footer>
       <AddCallAudioDialog open={audioGuideOpen} onOpenChange={setAudioGuideOpen} onRequest={addSystemAudio} />
     </div>
