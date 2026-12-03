@@ -40,6 +40,7 @@ export function useMeetingLiveTranscript(audio: MeetingAudio | null, meetingId?:
   const [listening, setListening] = useState(false);
   const [micSpeaking, setMicSpeaking] = useState(false);
   const [participantsSpeaking, setParticipantsSpeaking] = useState(false);
+  const [micConnected, setMicConnected] = useState(false);
   const [participantsConnected, setParticipantsConnected] = useState(false);
   const [retry, setRetry] = useState(0);
   const [error, setError] = useState(false);
@@ -48,11 +49,18 @@ export function useMeetingLiveTranscript(audio: MeetingAudio | null, meetingId?:
   useEffect(() => { setLines([]); setInterim(''); }, [meetingId]);
 
   useEffect(() => {
+    const micTracks = audio?.mic.getAudioTracks() || [];
+    const micEnded = () => setMicConnected(micTracks.some(track => track.readyState === 'live'));
+    micEnded();
+    micTracks.forEach(track => track.addEventListener('ended', micEnded));
     setParticipantsConnected(!!audio?.participants?.getAudioTracks().some(track => track.readyState === 'live'));
     const tracks = audio?.participants?.getAudioTracks() || [];
     const ended = () => setParticipantsConnected(tracks.some(track => track.readyState === 'live'));
     tracks.forEach(track => track.addEventListener('ended', ended));
-    return () => tracks.forEach(track => track.removeEventListener('ended', ended));
+    return () => {
+      tracks.forEach(track => track.removeEventListener('ended', ended));
+      micTracks.forEach(track => track.removeEventListener('ended', micEnded));
+    };
   }, [audio]);
 
   useEffect(() => {
@@ -93,12 +101,13 @@ export function useMeetingLiveTranscript(audio: MeetingAudio | null, meetingId?:
     if (!audio) { setStatus('Recording inactive'); return; }
     const Speech = (window as SpeechWindow).SpeechRecognition || (window as SpeechWindow).webkitSpeechRecognition;
     const trackSupported = supportsSpeechAudioTrack(navigator.userAgent);
-    if (!Speech || (participantsConnected && !trackSupported)) {
+    const participantsLive = !!audio.participants?.getAudioTracks().some(candidate => candidate.readyState === 'live');
+    if (!Speech || (participantsLive && !trackSupported)) {
       setStatus('Live captions unavailable — use desktop Chrome or Edge 135+');
       setError(true);
       return;
     }
-    const track = (participantsConnected ? audio.stream : audio.mic).getAudioTracks()[0];
+    const track = (participantsLive ? audio.stream : audio.mic).getAudioTracks()[0];
     if (!track || track.readyState !== 'live') {
       setStatus('Microphone disconnected'); setError(true); return;
     }
@@ -109,20 +118,26 @@ export function useMeetingLiveTranscript(audio: MeetingAudio | null, meetingId?:
     let disposed = false;
     let fatal = false;
     let restartTimer: ReturnType<typeof setTimeout> | undefined;
+    let connectionTimer: ReturnType<typeof setTimeout> | undefined;
     let restarts = 0;
     const current = () => !disposed && session.current === generation;
     const fail = (message: string) => {
       fatal = true;
+      clearTimeout(connectionTimer);
       setListening(false); setError(true); setStatus(message);
     };
     const start = () => {
       if (!current() || fatal) return;
       setListening(false); setStatus('Connecting live captions…');
+      connectionTimer = setTimeout(() => {
+        if (current()) { fail('Live captions did not connect — recording continues'); recognition.abort(); }
+      }, 10000);
       try { if (trackSupported) recognition.start(track); else recognition.start(); }
       catch { fail('Live captions could not start'); }
     };
     recognition.onstart = () => {
       if (!current()) return;
+      clearTimeout(connectionTimer);
       setListening(true); setError(false); setStatus('Listening');
     };
     recognition.onresult = event => {
@@ -147,6 +162,7 @@ export function useMeetingLiveTranscript(audio: MeetingAudio | null, meetingId?:
     };
     recognition.onend = () => {
       if (!current()) return;
+      clearTimeout(connectionTimer);
       setListening(false);
       if (fatal) return;
       if (track.readyState !== 'live') { fail('Audio disconnected — live captions stopped'); return; }
@@ -160,12 +176,13 @@ export function useMeetingLiveTranscript(audio: MeetingAudio | null, meetingId?:
     return () => {
       disposed = true;
       clearTimeout(restartTimer);
+      clearTimeout(connectionTimer);
       track.removeEventListener('ended', ended);
       recognition.onstart = null; recognition.onresult = null; recognition.onerror = null; recognition.onend = null;
       recognition.abort();
     };
   }, [audio, participantsConnected, meetingId, retry]);
 
-  return { lines, interim, status, listening, micSpeaking, participantsSpeaking, participantsConnected, error,
+  return { lines, interim, status, listening, micSpeaking, micConnected, participantsSpeaking, participantsConnected, error,
     retry: () => setRetry(value => value + 1) };
 }

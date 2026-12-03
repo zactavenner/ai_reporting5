@@ -21,7 +21,7 @@ export function MeetingLiveTranscript({ audio, meetingId }: { audio: MeetingAudi
           {transcript.error && audio && <Button size="sm" variant="ghost" onClick={transcript.retry} aria-label="Retry live transcription"><RefreshCw className="mr-1 h-3 w-3" />Retry</Button>}
           <div className="ml-auto flex flex-wrap items-center gap-4 text-xs">
             <span className={`inline-flex items-center gap-1.5 ${transcript.micSpeaking ? 'text-primary' : 'text-muted-foreground'}`}>
-              <Mic className="h-3.5 w-3.5" />You · {audio ? transcript.micSpeaking ? 'Audio detected' : 'Mic on' : 'Mic off'}
+              <Mic className="h-3.5 w-3.5" />You · {transcript.micConnected ? transcript.micSpeaking ? 'Audio detected' : 'Mic on' : 'Mic off'}
             </span>
             <span className={`inline-flex items-center gap-1.5 ${transcript.participantsSpeaking ? 'text-primary' : 'text-muted-foreground'}`}>
               <Users className="h-3.5 w-3.5" />Participants · {transcript.participantsConnected ? transcript.participantsSpeaking ? 'Audio detected' : 'Call audio on' : 'Call audio off'}

@@ -1,8 +1,9 @@
 # Roadmap — Setter rebuild (molded from PPS - Setting)
 
 # Meeting live transcription
-- Add shared live captions below Huddle and weekly meeting buttons, with microphone and participant capture indicators.
-- Verify recognition lifecycle, shared-audio routing, and screen layout; real speech requires browser speech service access.
+- Done: shared live captions below Huddle and weekly meeting buttons, with microphone and participant capture indicators.
+- Done: recognition lifecycle and shared-audio routing tests; desktop/mobile caption panel checked with simulated recognition.
+- Open: verify real speech in a live meeting; test account cannot pass the dashboard password gate, and the sandbox browser speech service did not connect.
 
 ## Done
 - Phase 1: Script & coach panel (client/agency scripts, objection replies), hot-lead flag + Hot queue tab, hotkeys 1–7 / H.

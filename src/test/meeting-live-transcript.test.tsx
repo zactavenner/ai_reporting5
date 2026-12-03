@@ -75,7 +75,8 @@ describe('Live meeting transcription', () => {
   it('never claims participant captions on a browser that ignores the audio track argument', () => {
     vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Version/18.0 Safari/605.1.15');
     const { audio, mixed, participants } = fixture();
-    const { result } = renderHook(() => useMeetingLiveTranscript({ ...audio, stream: mixed.stream, participants: participants.stream }, 'weekly'));
+    const input = { ...audio, stream: mixed.stream, participants: participants.stream };
+    const { result } = renderHook(() => useMeetingLiveTranscript(input, 'weekly'));
     expect(FakeRecognition.instances).toHaveLength(0);
     expect(result.current.listening).toBe(false);
     expect(result.current.error).toBe(true);
@@ -110,5 +111,32 @@ describe('Live meeting transcription', () => {
     act(() => latest().onresult?.({ resultIndex: 0, results: [{ isFinal: true, 0: { transcript: 'Private meeting A' } }] }));
     rerender({ id: 'client-b-meeting' });
     expect(result.current.lines).toEqual([]);
+  });
+
+  it('returns to my mic after shared participant audio disconnects', () => {
+    const { audio, mixed, participants, mic } = fixture();
+    const input = { ...audio, stream: mixed.stream, participants: participants.stream };
+    const { result } = renderHook(() => useMeetingLiveTranscript(input, 'weekly'));
+    act(() => { participants.track.readyState = 'ended'; participants.track.dispatchEvent(new Event('ended')); });
+    expect(result.current.participantsConnected).toBe(false);
+    expect(latest().start).toHaveBeenLastCalledWith(mic.track);
+  });
+
+  it('bounds automatic recognition reconnect attempts', () => {
+    const { audio } = fixture();
+    const { result } = renderHook(() => useMeetingLiveTranscript(audio, 'huddle'));
+    for (let i = 0; i < 4; i++) act(() => { latest().onend?.(); vi.advanceTimersByTime(750); });
+    expect(latest().start).toHaveBeenCalledTimes(4);
+    expect(result.current.error).toBe(true);
+    expect(result.current.listening).toBe(false);
+  });
+
+  it('fails visibly if the browser speech service never connects', () => {
+    const { audio } = fixture();
+    const { result } = renderHook(() => useMeetingLiveTranscript(audio, 'huddle'));
+    act(() => vi.advanceTimersByTime(10000));
+    expect(result.current.error).toBe(true);
+    expect(result.current.listening).toBe(false);
+    expect(latest().abort).toHaveBeenCalledTimes(1);
   });
 });
