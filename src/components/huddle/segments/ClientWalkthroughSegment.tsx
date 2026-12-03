@@ -5,12 +5,15 @@ import { ChevronLeft, ChevronRight, SkipForward } from 'lucide-react';
 import { useHuddleClients } from '@/hooks/useHuddleClients';
 import { supabase } from '@/integrations/supabase/client';
 import { ClientReviewCard } from './ClientReviewCard';
+import { ClientLiveAssist } from './ClientLiveAssist';
 
 interface Props {
   huddleId: string;
   subIndex: number;
   onSubIndexChange: (idx: number) => void;
   onAdvanceSegment: () => void;
+  captions?: { text: string; at: number }[];
+  onPendingChange?: (n: number) => void;
 }
 
 /**
@@ -18,7 +21,9 @@ interface Props {
  * writes to `huddle_client_reviews` so the recap + monthly analytics know which
  * clients were actually covered.
  */
-export function ClientWalkthroughSegment({ huddleId, subIndex, onSubIndexChange, onAdvanceSegment }: Props) {
+export function ClientWalkthroughSegment({ huddleId, subIndex, onSubIndexChange, onAdvanceSegment, captions = [], onPendingChange }: Props) {
+  const pendingRef = useRef(0);
+  const setPending = (n: number) => { pendingRef.current = n; onPendingChange?.(n); };
   const { clients, isLoading } = useHuddleClients();
   const safeIdx = Math.min(Math.max(0, subIndex), Math.max(0, clients.length - 1));
   const current = clients[safeIdx];
@@ -38,6 +43,7 @@ export function ClientWalkthroughSegment({ huddleId, subIndex, onSubIndexChange,
   }, [huddleId, current?.id, safeIdx]);
 
   const markAndAdvance = async (status: 'reviewed' | 'skipped') => {
+    if (pendingRef.current > 0 && !window.confirm(`${pendingRef.current} proposed task(s) not approved yet. Switch client anyway?`)) return;
     if (current) {
       const duration_s = Math.max(1, Math.round((Date.now() - startedAtRef.current) / 1000));
       await (supabase as any)
@@ -104,6 +110,7 @@ export function ClientWalkthroughSegment({ huddleId, subIndex, onSubIndexChange,
       </div>
 
       {current && <ClientReviewCard client={current} />}
+      {current && <ClientLiveAssist key={current.id} huddleId={huddleId} clientId={current.id} clientName={current.name} captions={captions} onPendingChange={setPending} />}
     </div>
   );
 }

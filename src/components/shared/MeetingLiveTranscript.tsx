@@ -3,8 +3,11 @@ import { Mic, Users, RefreshCw, AudioLines } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { useMeetingLiveTranscript, formatCaptionTime, type MeetingAudio } from '@/hooks/useMeetingLiveTranscript';
 
-export function MeetingLiveTranscript({ audio, meetingId }: { audio: MeetingAudio | null; meetingId?: string }) {
-  const transcript = useMeetingLiveTranscript(audio, meetingId);
+type LiveTranscript = ReturnType<typeof useMeetingLiveTranscript>;
+
+export function MeetingLiveTranscript({ audio, meetingId, transcript: shared }: { audio: MeetingAudio | null; meetingId?: string; transcript?: LiveTranscript }) {
+  const own = useMeetingLiveTranscript(shared ? null : audio, meetingId);
+  const transcript = shared ?? own;
   const scroll = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;

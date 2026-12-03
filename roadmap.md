@@ -34,6 +34,6 @@
 - First paid end-to-end render not yet run.
 
 ## Huddle client walkthrough (requested Dec 3)
-- [ ] Turn each client's live discussion into tasks as you move through clients (waiting on: auto-create vs. approve)
-- [ ] "AI Summary of Client" card at the bottom of each client
-- [ ] Primary offer as the AI's source for offer confirmation, with a quick pitch-deck preview
+- [x] Live-proposed tasks per client, approved before switching (due tomorrow, auto-assigned)
+- [x] "AI Summary of Client" card at the bottom of each client
+- [x] Primary offer as the AI's source for offer confirmation, with a quick pitch-deck preview

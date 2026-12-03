@@ -149,3 +149,10 @@ describe('caption timestamps', () => {
     expect(formatCaptionTime(3_725_000)).toBe('1:02:05');
   });
 });
+
+import { tomorrow } from '@/components/huddle/segments/ClientLiveAssist';
+describe('huddle proposed task due date', () => {
+  it('defaults to tomorrow', () => {
+    expect(tomorrow(new Date(2026, 11, 31, 10))).toBe('2027-01-01');
+  });
+});

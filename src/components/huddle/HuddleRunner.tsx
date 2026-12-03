@@ -16,7 +16,7 @@ import { toast } from 'sonner';
 import { captureMicPlusSystemAudio, requestTabAudioStream } from '@/lib/huddle/captureAudio';
 import { AddCallAudioDialog } from '@/components/shared/AddCallAudioDialog';
 import { MeetingLiveTranscript } from '@/components/shared/MeetingLiveTranscript';
-import type { MeetingAudio } from '@/hooks/useMeetingLiveTranscript';
+import { useMeetingLiveTranscript, type MeetingAudio } from '@/hooks/useMeetingLiveTranscript';
 
 function fmt(s: number) {
   const neg = s < 0;
@@ -60,6 +60,8 @@ export function HuddleRunner({ onFinish }: { onFinish?: () => void }) {
   const [finalizing, setFinalizing] = useState(false);
   const [celebrate, setCelebrate] = useState(false);
   const autoFinishedRef = useRef(false);
+  const liveTranscript = useMeetingLiveTranscript(liveAudio, huddle?.id);
+  const pendingTasksRef = useRef(0);
 
   const timer = huddle?.timer_state;
   const timing = useSegmentTiming(agenda, timer || { segment_index: 0, segment_started_at: null, paused_at: null, paused_elapsed_s: 0, auto_advance: false, running: false, finished: false, extra_s: 0 });
@@ -319,6 +321,7 @@ export function HuddleRunner({ onFinish }: { onFinish?: () => void }) {
   // in the clients segment).
   const walkthroughAdvance = async (status: 'reviewed' | 'skipped') => {
     if (seg?.key === 'clients') {
+      if (pendingTasksRef.current > 0 && !window.confirm(`${pendingTasksRef.current} proposed task(s) not approved yet. Switch client anyway?`)) return;
       const idx = timer?.sub_index ?? 0;
       const current = clients[idx];
       if (current && huddle) {
@@ -445,6 +448,8 @@ export function HuddleRunner({ onFinish }: { onFinish?: () => void }) {
             subIndex={timer.sub_index ?? 0}
             onSubIndexChange={(idx) => updateTimer({ sub_index: idx })}
             onAdvanceSegment={next}
+            captions={liveTranscript.entries}
+            onPendingChange={(n) => { pendingTasksRef.current = n; }}
           />
         );
       case 'close': return <CloseSegment huddle={huddle} agenda={agenda} />;
@@ -605,7 +610,7 @@ export function HuddleRunner({ onFinish }: { onFinish?: () => void }) {
         <Button size="lg" variant="ghost" onClick={restart} className="h-12 px-4 text-base text-muted-foreground hover:text-foreground" disabled={finalizing} title="Delete this huddle and start over">
           <RotateCcw className="w-5 h-5 mr-2" />Restart
         </Button>
-        <MeetingLiveTranscript audio={liveAudio} meetingId={huddle.id} />
+        <MeetingLiveTranscript audio={liveAudio} meetingId={huddle.id} transcript={liveTranscript} />
       </footer>
       <AddCallAudioDialog open={audioGuideOpen} onOpenChange={setAudioGuideOpen} onRequest={addSystemAudio} />
     </div>
