@@ -115,7 +115,7 @@ export function HuddleRunner({ onFinish }: { onFinish?: () => void }) {
       captureStopRef.current = capture.stop;
       chunksRef.current = [];
       const preferredMime = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'].find((type) => MediaRecorder.isTypeSupported(type));
-      const rec = preferredMime ? new MediaRecorder(capture.stream, { mimeType: preferredMime }) : new MediaRecorder(capture.stream);
+      const rec = new MediaRecorder(capture.stream, { ...(preferredMime ? { mimeType: preferredMime } : {}), audioBitsPerSecond: 24000 });
       recordingMimeTypeRef.current = rec.mimeType || preferredMime || 'audio/webm';
       rec.ondataavailable = (e) => { if (e.data.size > 0) chunksRef.current.push(e.data); };
       rec.onerror = (e) => console.error('MediaRecorder error', e);
@@ -157,7 +157,7 @@ export function HuddleRunner({ onFinish }: { onFinish?: () => void }) {
       await new Promise((r) => setTimeout(r, 250));
       chunksRef.current = preservedChunks;
       const preferredMime = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'].find((type) => MediaRecorder.isTypeSupported(type));
-      const next = preferredMime ? new MediaRecorder(dest.stream, { mimeType: preferredMime }) : new MediaRecorder(dest.stream);
+      const next = new MediaRecorder(dest.stream, { ...(preferredMime ? { mimeType: preferredMime } : {}), audioBitsPerSecond: 24000 });
       next.ondataavailable = (e) => { if (e.data.size > 0) chunksRef.current.push(e.data); };
       next.start(1000);
       mediaRecorderRef.current = next;
