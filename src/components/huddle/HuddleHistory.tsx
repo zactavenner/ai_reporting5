@@ -30,7 +30,7 @@ interface Row {
   tasks_done: number;
   wins_count: number;
   blockers_count: number;
-  client_breakdown: { name: string; duration_s: number; status: string }[];
+  client_breakdown: { name: string; duration_s: number; status: string; ai_summary?: string }[];
 }
 
 function fmt(s: number | null) {
@@ -53,7 +53,7 @@ export function HuddleHistory() {
       const [{ data: attRows }, { data: tasks }, { data: reviews }, { data: wins }, { data: blockers }] = await Promise.all([
         supabase.from('huddle_attendance').select('member_name').eq('huddle_id', h.id),
         supabase.from('tasks').select('id,status').eq('huddle_id', h.id),
-        (supabase as any).from('huddle_client_reviews').select('client_id,duration_s,status,clients(name)').eq('huddle_id', h.id),
+        (supabase as any).from('huddle_client_reviews').select('client_id,duration_s,status,ai_summary,clients(name)').eq('huddle_id', h.id),
         supabase.from('huddle_wins').select('id').eq('huddle_id', h.id),
         supabase.from('huddle_blockers').select('id').eq('huddle_id', h.id),
       ]);
@@ -65,7 +65,7 @@ export function HuddleHistory() {
       const clients_skipped = revs.filter(r => r.status === 'skipped').length;
       const client_time_s = revs.reduce((s, r) => s + (Number(r.duration_s) || 0), 0);
       const client_breakdown = revs
-        .map(r => ({ name: r?.clients?.name || 'Unknown', duration_s: Number(r.duration_s) || 0, status: r.status || 'reviewed' }))
+        .map(r => ({ name: r?.clients?.name || 'Unknown', duration_s: Number(r.duration_s) || 0, status: r.status || 'reviewed', ai_summary: (r.ai_summary as string) || '' }))
         .sort((a, b) => b.duration_s - a.duration_s);
       enriched.push({
         id: h.id,
@@ -258,12 +258,22 @@ export function HuddleHistory() {
                             </div>
                           </div>
                         )}
+                        {r.client_breakdown.some(c => c.ai_summary) && (
+                          <div>
+                            <div className="text-xs font-semibold uppercase text-muted-foreground mb-1">AI summary per client</div>
+                            <div className="grid gap-2 md:grid-cols-2 text-xs">
+                              {r.client_breakdown.filter(c => c.ai_summary).map((c, i) => (
+                                <div key={i} className="rounded-md border bg-background p-2"><div className="font-medium mb-0.5">{c.name}</div><p className="text-muted-foreground leading-relaxed">{c.ai_summary}</p></div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
                         <PastCallPlayer
                           recordingUrl={r.recording_url}
                           transcript={r.transcript}
                           summary={r.summary_text}
                           proposedTasks={r.proposed_tasks}
-                          taskExtras={{ huddle_id: r.id }}
+                          taskExtras={{ huddle_id: r.id, due_date: new Date(Date.now() + 86400000).toISOString().slice(0, 10) }}
                         />
                       </div>
                     </TableCell>

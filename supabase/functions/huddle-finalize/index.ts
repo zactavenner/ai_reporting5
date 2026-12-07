@@ -8,7 +8,8 @@ const corsHeaders = {
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
 };
 
-const SUMMARY_MODELS = ["openrouter/owl-alpha", "openai/gpt-4o-mini", "google/gemini-2.0-flash-001"];
+// owl-alpha was retired by OpenRouter (404), so it is no longer first in line.
+const SUMMARY_MODELS = ["openai/gpt-4o-mini", "google/gemini-2.0-flash-001"];
 
 function cleanModelText(text: string) {
   const cleaned = String(text || "").replace(/```[\s\S]*?```/g, "").trim();
@@ -30,9 +31,15 @@ serve(async (req) => {
   let huddleIdForError: string | null = null;
 
   try {
-    const { huddle_id } = await req.json();
+    const body = await req.json();
+    const huddle_id = body?.huddle_id;
+    const liveTranscript = typeof body?.live_transcript === "string" ? body.live_transcript.slice(-60000) : "";
     if (!huddle_id) throw new Error("huddle_id required");
     huddleIdForError = huddle_id;
+
+    // Run in the background so long recordings aren't cut off when the request times out.
+    const work = (async () => {
+      try {
 
     const { data: huddle, error: hErr } = await supabase
       .from("huddles")
@@ -79,17 +86,24 @@ serve(async (req) => {
       const path = idx >= 0 ? huddle.recording_url.slice(idx + marker.length).split("?")[0] : null;
       if (path) {
         const { data: blob, error: dlErr } = await supabase.storage.from("weekly-call-recordings").download(path);
-        if (dlErr) throw dlErr;
         try {
-          transcript = await transcribeRecording(blob, {
-            fileName: path.split("/").pop() || "huddle-recording.webm",
-            prompt: "Daily agency huddle. Transcribe verbatim with speaker turns if identifiable.",
-          });
+          if (dlErr) throw dlErr;
+          // Cap the wait so a slow transcription can't leave the recap stuck "processing".
+          transcript = await Promise.race([
+            transcribeRecording(blob, {
+              fileName: path.split("/").pop() || "huddle-recording.webm",
+              prompt: "Daily agency huddle. Transcribe verbatim with speaker turns if identifiable.",
+            }),
+            new Promise<string>((_, rej) => setTimeout(() => rej(new Error("transcription timed out")), 200_000)),
+          ]);
         } catch (e) {
           console.warn("transcription failed:", e);
         }
       }
     }
+
+    // Live captions from the meeting stand in when the recording can't be transcribed.
+    if (!transcript && liveTranscript) transcript = liveTranscript;
 
     const contextBlock = [
       winsText ? `WINS:\n${winsText}` : "",
@@ -128,10 +142,11 @@ serve(async (req) => {
           tasks: Array<{ title: string; priority?: string; client_id?: string | null }>;
           per_client_notes?: Record<string, string>;
         }>([
-          { role: "system", content: 'Extract action items and per-client notes from a daily huddle. Return strict JSON: {"tasks":[{"title":"...","priority":"low|medium|high","client_id":"<uuid or null>"}], "per_client_notes": {"<client_id>": "1-2 sentence note"}}. Only concrete owner-actionable tasks. Max 15. Only use client_ids from the provided list.' },
+          { role: "system", content: 'Extract action items and per-client notes from a daily agency huddle transcript. Return strict JSON: {"tasks":[{"title":"short imperative action","priority":"low|medium|high","client_id":"<uuid or null>","assignee":"team member name or empty"}], "per_client_notes": {"<client_id>": "1-2 sentence status note"}}. Write a per_client_notes entry for EVERY client from the list that was discussed in the transcript. Include every follow-up someone said they would do, or that was asked of someone (check, fix, send, call, update, launch, pause). Max 20 tasks. Only use client_ids from the provided list.' },
           { role: "user", content: `KNOWN CLIENT IDS:\n${clientList}\n\n${contextBlock}` },
-        ], { temperature: 0.1, max_tokens: 1200 });
-        proposedTasks = Array.isArray(taskRes.data?.tasks) ? taskRes.data.tasks.slice(0, 15) : [];
+        ], { models: SUMMARY_MODELS, temperature: 0.1, max_tokens: 3000 });
+        proposedTasks = Array.isArray(taskRes.data?.tasks) ? taskRes.data.tasks.slice(0, 20) : [];
+        console.log(`task extract: ${proposedTasks.length} tasks, ${Object.keys(taskRes.data?.per_client_notes || {}).length} client notes`);
         perClientNotes = (taskRes.data?.per_client_notes as Record<string, string>) || {};
       } catch (e) { console.warn("task extract failed:", e); }
     }
@@ -152,7 +167,15 @@ serve(async (req) => {
       finalize_status: "done",
     }).eq("id", huddle_id);
 
-    return new Response(JSON.stringify({ ok: true, transcript_len: transcript.length, tasks: proposedTasks.length }), {
+      } catch (err) {
+        console.error("huddle-finalize background error:", err);
+        try { await supabase.from("huddles").update({ finalize_status: "error" }).eq("id", huddle_id); } catch (_) {}
+      }
+    })();
+    // @ts-ignore EdgeRuntime is provided by the edge runtime
+    if (typeof EdgeRuntime !== "undefined") EdgeRuntime.waitUntil(work); else await work;
+
+    return new Response(JSON.stringify({ ok: true, queued: true }), {
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
   } catch (err) {

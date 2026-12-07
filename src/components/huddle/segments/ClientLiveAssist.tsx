@@ -16,7 +16,9 @@ type Proposal = { id: string; title: string; assignee_id: string | null; due: st
 export function tomorrow(now = new Date()) { return format(addDays(now, 1), 'yyyy-MM-dd'); }
 
 /** Live per-client card: offer brain + deck preview, AI summary, and tasks proposed from captions for approval. */
-export function ClientLiveAssist({ huddleId, clientId, clientName, captions, onPendingChange }: { huddleId: string; clientId: string; clientName: string; captions: Caption[]; onPendingChange?: (n: number) => void }) {
+export type SwitchGate = () => Promise<boolean>;
+
+export function ClientLiveAssist({ huddleId, clientId, clientName, captions, onPendingChange, gateRef }: { huddleId: string; clientId: string; clientName: string; captions: Caption[]; onPendingChange?: (n: number) => void; gateRef?: { current: SwitchGate | null } }) {
   const { currentMember } = useTeamMember();
   // Only captions spoken while this client is on screen.
   const seen = useRef<Set<Caption> | null>(null);
@@ -49,33 +51,73 @@ export function ClientLiveAssist({ huddleId, clientId, clientName, captions, onP
   const [busy, setBusy] = useState(false);
   const lastSent = useRef(-1);
 
-  const analyze = async (force = false) => {
-    if (busy || (!force && mine.length === lastSent.current)) return;
-    lastSent.current = mine.length;
+  const inflight = useRef<Promise<number> | null>(null);
+  const pendingCount = useRef(0);
+  const mineRef = useRef(mine); mineRef.current = mine;
+
+  // Returns how many new proposals came back.
+  const analyze = async (force = false): Promise<number> => {
+    if (inflight.current) return inflight.current;
+    const snap = mineRef.current;
+    if (!force && snap.length === lastSent.current) return 0;
+    if (!snap.length && !force) return 0;
+    lastSent.current = snap.length;
     setBusy(true);
-    try {
-      const transcript = mine.map(c => `[${formatCaptionTime(c.at)}] ${c.text}`).join('\n');
-      const { data, error } = await supabase.functions.invoke('huddle-client-assist', {
-        body: { client_id: clientId, transcript }, headers: dashboardTokenHeaders(),
-      });
-      if (error) throw error;
-      setSummary(data.summary || ''); setOfferCheck(data.offer_check || '');
-      setProposals(prev => {
-        const known = new Set(prev.map(p => p.title.toLowerCase()));
-        const added = (data.tasks || []).filter((t: any) => !known.has(t.title.toLowerCase()))
-          .map((t: any) => ({ id: crypto.randomUUID(), title: t.title, assignee_id: t.assignee_id ?? currentMember?.id ?? null, due: tomorrow(), state: 'pending' as const }));
-        return [...prev, ...added];
-      });
-    } catch { toast.error('AI summary unavailable right now'); }
-    finally { setBusy(false); }
+    const run = (async () => {
+      try {
+        const transcript = snap.map(c => `[${formatCaptionTime(c.at)}] ${c.text}`).join('\n');
+        const { data, error } = await supabase.functions.invoke('huddle-client-assist', {
+          body: { client_id: clientId, transcript }, headers: dashboardTokenHeaders(),
+        });
+        if (error) throw error;
+        setSummary(data.summary || ''); setOfferCheck(data.offer_check || '');
+        if (data.summary) {
+          // Keep the per-client summary with this huddle so the recap shows it.
+          (supabase as any).from('huddle_client_reviews').update({ ai_summary: data.summary })
+            .eq('huddle_id', huddleId).eq('client_id', clientId).then(() => {});
+        }
+        let addedCount = 0;
+        setProposals(prev => {
+          const known = new Set(prev.map(p => p.title.toLowerCase()));
+          const added = (data.tasks || []).filter((t: any) => !known.has(t.title.toLowerCase()))
+            .map((t: any) => ({ id: crypto.randomUUID(), title: t.title, assignee_id: t.assignee_id ?? currentMember?.id ?? null, due: tomorrow(), state: 'pending' as const }));
+          addedCount = added.length;
+          const next = [...prev, ...added];
+          pendingCount.current = next.filter(p => p.state === 'pending').length;
+          return next;
+        });
+        return addedCount;
+      } catch { toast.error('AI summary unavailable right now'); return 0; }
+      finally { setBusy(false); inflight.current = null; }
+    })();
+    inflight.current = run;
+    return run;
   };
 
-  // Refresh about every 40s while new speech arrives for this client.
+  // First pass ~8s after talking starts, then every ~30s while speech keeps coming.
+  const hasSpeech = mine.length > 0;
   useEffect(() => {
-    if (!mine.length) return;
-    const t = setTimeout(() => analyze(), lastSent.current < 0 ? 8000 : 40000);
-    return () => clearTimeout(t);
-  }, [mine.length]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (!hasSpeech) return;
+    const first = setTimeout(() => analyze(), 8000);
+    const every = setInterval(() => analyze(), 30000);
+    return () => { clearTimeout(first); clearInterval(every); };
+  }, [hasSpeech]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Before switching client: catch up on anything said since the last pass, then
+  // hold the switch while proposed tasks still wait for Approve / dismiss.
+  useEffect(() => {
+    if (!gateRef) return;
+    gateRef.current = async () => {
+      if (mineRef.current.length && mineRef.current.length !== lastSent.current) {
+        toast.message(`Checking ${clientName} for tasks…`);
+        await analyze();
+      } else if (inflight.current) await inflight.current;
+      const n = pendingCount.current;
+      if (n === 0) return true;
+      return window.confirm(`${n} proposed task(s) for ${clientName} still need Approve or dismiss. Switch client anyway?`);
+    };
+    return () => { gateRef.current = null; };
+  }); // eslint-disable-line react-hooks/exhaustive-deps
 
   const update = (id: string, patch: Partial<Proposal>) => setProposals(p => p.map(x => x.id === id ? { ...x, ...patch } : x));
   const approve = async (p: Proposal) => {
@@ -87,6 +129,7 @@ export function ClientLiveAssist({ huddleId, clientId, clientName, captions, onP
     update(p.id, { state: 'added' });
   };
   const pending = proposals.filter(p => p.state === 'pending');
+  pendingCount.current = pending.length;
   useEffect(() => { onPendingChange?.(pending.length); return () => onPendingChange?.(0); }, [pending.length]); // eslint-disable-line react-hooks/exhaustive-deps
   const deck = offer?.pitch_deck_url || (offer?.file_type?.includes('pdf') ? offer?.file_url : null);
   const embed = useMemo(() => deck && /drive\.google\.com|docs\.google\.com/.test(deck) ? deck.replace(/\/(view|edit)[^/]*$/, '/preview') : deck, [deck]);

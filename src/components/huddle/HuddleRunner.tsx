@@ -16,7 +16,7 @@ import { toast } from 'sonner';
 import { captureMicPlusSystemAudio, requestTabAudioStream } from '@/lib/huddle/captureAudio';
 import { AddCallAudioDialog } from '@/components/shared/AddCallAudioDialog';
 import { MeetingLiveTranscript } from '@/components/shared/MeetingLiveTranscript';
-import { useMeetingLiveTranscript, type MeetingAudio } from '@/hooks/useMeetingLiveTranscript';
+import { useMeetingLiveTranscript, formatCaptionTime, type MeetingAudio } from '@/hooks/useMeetingLiveTranscript';
 
 function fmt(s: number) {
   const neg = s < 0;
@@ -62,6 +62,7 @@ export function HuddleRunner({ onFinish }: { onFinish?: () => void }) {
   const autoFinishedRef = useRef(false);
   const liveTranscript = useMeetingLiveTranscript(liveAudio, huddle?.id);
   const pendingTasksRef = useRef(0);
+  const switchGateRef = useRef<(() => Promise<boolean>) | null>(null);
 
   const timer = huddle?.timer_state;
   const timing = useSegmentTiming(agenda, timer || { segment_index: 0, segment_started_at: null, paused_at: null, paused_elapsed_s: 0, auto_advance: false, running: false, finished: false, extra_s: 0 });
@@ -321,7 +322,7 @@ export function HuddleRunner({ onFinish }: { onFinish?: () => void }) {
   // in the clients segment).
   const walkthroughAdvance = async (status: 'reviewed' | 'skipped') => {
     if (seg?.key === 'clients') {
-      if (pendingTasksRef.current > 0 && !window.confirm(`${pendingTasksRef.current} proposed task(s) not approved yet. Switch client anyway?`)) return;
+      if (switchGateRef.current && !(await switchGateRef.current())) return;
       const idx = timer?.sub_index ?? 0;
       const current = clients[idx];
       if (current && huddle) {
@@ -366,7 +367,7 @@ export function HuddleRunner({ onFinish }: { onFinish?: () => void }) {
     toast.success(recordingUrl ? 'Huddle wrapped — transcribing in the background' : 'Huddle wrapped — summarizing notes; no usable recording captured');
     setCelebrate(true);
     setTimeout(() => setCelebrate(false), 2600);
-    supabase.functions.invoke('huddle-finalize', { body: { huddle_id: huddle.id } }).then((res) => {
+    supabase.functions.invoke('huddle-finalize', { body: { huddle_id: huddle.id, live_transcript: liveTranscript.entries.map((e) => `[${formatCaptionTime(e.at)}] ${e.text}`).join('\n').slice(-60000) } }).then((res) => {
       if (res.error) toast.error('Summary failed — use Retry from history.');
     }).catch((err) => {
       console.error('Finalize trigger failed:', err);
@@ -450,6 +451,7 @@ export function HuddleRunner({ onFinish }: { onFinish?: () => void }) {
             onAdvanceSegment={next}
             captions={liveTranscript.entries}
             onPendingChange={(n) => { pendingTasksRef.current = n; }}
+            gateRef={switchGateRef}
           />
         );
       case 'close': return <CloseSegment huddle={huddle} agenda={agenda} />;

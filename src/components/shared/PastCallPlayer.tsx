@@ -123,7 +123,7 @@ export function PastCallPlayer({
         stage: 'to-do',
         priority: task.priority || 'medium',
         category: CATEGORY_LABEL[cat],
-        assigned_to: assignee?.name || null,
+        assigned_to: assignee?.id || null,
         created_by: currentMember?.id ?? null,
         source: 'call-recap',
         ...(clientId ? { client_id: clientId } : {}),
