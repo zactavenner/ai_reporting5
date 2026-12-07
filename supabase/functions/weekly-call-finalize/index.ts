@@ -8,7 +8,8 @@ const corsHeaders = {
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
 };
 
-const SUMMARY_MODELS = ["openrouter/owl-alpha", "openai/gpt-4o-mini", "google/gemini-2.0-flash-001"];
+// owl-alpha was retired by OpenRouter (404), so it is no longer first in line.
+const SUMMARY_MODELS = ["openai/gpt-4o-mini", "google/gemini-2.0-flash-001"];
 
 function cleanModelText(text: string) {
   const cleaned = String(text || "").replace(/```[\s\S]*?```/g, "").trim();
@@ -30,9 +31,15 @@ serve(async (req) => {
   let callIdForError: string | null = null;
 
   try {
-    const { call_id } = await req.json();
+    const body = await req.json();
+    const call_id = body?.call_id;
+    const liveTranscript = typeof body?.live_transcript === "string" ? body.live_transcript.slice(-60000) : "";
     if (!call_id) throw new Error("call_id required");
     callIdForError = call_id;
+
+    // Run in the background so long recordings aren't cut off when the request times out.
+    const work = (async () => {
+      try {
 
     const { data: call, error: callErr } = await supabase
       .from("client_weekly_calls")
@@ -77,18 +84,24 @@ serve(async (req) => {
       const path = idx >= 0 ? call.recording_url.slice(idx + marker.length).split("?")[0] : null;
       if (path) {
         const { data: blob, error: dlErr } = await supabase.storage.from("weekly-call-recordings").download(path);
-        if (dlErr) throw dlErr;
-        try {
-          transcript = await transcribeRecording(blob, {
-            fileName: path.split("/").pop() || "weekly-call-recording.webm",
-            prompt: "Weekly client marketing call. Transcribe verbatim with speaker turns if identifiable.",
-          });
+        if (dlErr) console.warn("recording download failed:", dlErr);
+        if (blob) try {
+          transcript = await Promise.race([
+            transcribeRecording(blob, {
+              fileName: path.split("/").pop() || "weekly-call-recording.webm",
+              prompt: "Weekly client marketing call. Transcribe verbatim with speaker turns if identifiable.",
+            }),
+            new Promise<string>((_, rej) => setTimeout(() => rej(new Error("transcription timed out")), 200_000)),
+          ]);
         } catch (e) {
           console.warn("transcription failed:", e);
           transcript = "";
         }
       }
     }
+
+    // Live captions from the call stand in when the recording can't be transcribed.
+    if (!transcript && liveTranscript) transcript = liveTranscript;
 
     let summary = "";
     let title = "";
@@ -128,7 +141,7 @@ serve(async (req) => {
         const taskRes = await callOpenRouterJSON<{ tasks: Array<{ title: string; priority?: string }> }>([
           { role: "system", content: 'Extract action items from a weekly client call. Return strict JSON: {"tasks":[{"title":"...","priority":"low|medium|high"}]}. Prioritize items explicitly listed in FACILITATOR RECAP NOTES, then transcript-derived actions. Only concrete owner-actionable tasks. Max 10.' },
           { role: "user", content: contextBlock },
-        ], { temperature: 0.1, max_tokens: 800 });
+        ], { models: SUMMARY_MODELS, temperature: 0.1, max_tokens: 800 });
         proposedTasks = Array.isArray(taskRes.data?.tasks) ? taskRes.data.tasks.slice(0, 10) : [];
       } catch (e) {
         console.warn("task extract failed:", e);
@@ -143,7 +156,15 @@ serve(async (req) => {
       finalize_status: "done",
     }).eq("id", call_id);
 
-    return new Response(JSON.stringify({ ok: true, transcript_len: transcript.length, tasks: proposedTasks.length }), {
+      } catch (err) {
+        console.error("weekly-call-finalize background error:", err);
+        try { await supabase.from("client_weekly_calls").update({ finalize_status: "error" }).eq("id", call_id); } catch (_) {}
+      }
+    })();
+    // @ts-ignore EdgeRuntime is provided by the edge runtime
+    if (typeof EdgeRuntime !== "undefined") EdgeRuntime.waitUntil(work); else await work;
+
+    return new Response(JSON.stringify({ ok: true, queued: true }), {
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
   } catch (err) {

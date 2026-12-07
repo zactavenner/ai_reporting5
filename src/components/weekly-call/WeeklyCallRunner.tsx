@@ -14,7 +14,7 @@ import { WeeklyCallSettingsDrawer } from './WeeklyCallSettingsDrawer';
 import { captureMicPlusSystemAudio, requestTabAudioStream } from '@/lib/huddle/captureAudio';
 import { AddCallAudioDialog } from '@/components/shared/AddCallAudioDialog';
 import { MeetingLiveTranscript } from '@/components/shared/MeetingLiveTranscript';
-import type { MeetingAudio } from '@/hooks/useMeetingLiveTranscript';
+import { useMeetingLiveTranscript, formatCaptionTime, type MeetingAudio } from '@/hooks/useMeetingLiveTranscript';
 
 function fmt(s: number) {
   const neg = s < 0;
@@ -81,6 +81,7 @@ export function WeeklyCallRunner({ clientId, onFinish }: { clientId: string; onF
   const [isRecording, setIsRecording] = useState(false);
   const [systemAudioOn, setSystemAudioOn] = useState(false);
   const [liveAudio, setLiveAudio] = useState<MeetingAudio | null>(null);
+  const liveTranscript = useMeetingLiveTranscript(liveAudio, call?.id);
   const [audioGuideOpen, setAudioGuideOpen] = useState(false);
   const [finalizing, setFinalizing] = useState(false);
   const [uploading, setUploading] = useState(false);
@@ -329,7 +330,7 @@ export function WeeklyCallRunner({ clientId, onFinish }: { clientId: string; onF
     toast.success(recordingUrl ? 'Call wrapped — transcribing in the background' : 'Call wrapped — summarizing notes; no usable recording captured');
     setCelebrate(true);
     setTimeout(() => setCelebrate(false), 2600);
-    supabase.functions.invoke('weekly-call-finalize', { body: { call_id: call.id } })
+    supabase.functions.invoke('weekly-call-finalize', { body: { call_id: call.id, live_transcript: liveTranscript.entries.map((e) => `[${formatCaptionTime(e.at)}] ${e.text}`).join('\n').slice(-60000) } })
       .then((res) => {
         if (res.error) toast.error('Summary failed — use Retry from Past calls.');
       })
@@ -515,7 +516,7 @@ export function WeeklyCallRunner({ clientId, onFinish }: { clientId: string; onF
         <Button variant="ghost" onClick={restart} className="text-muted-foreground hover:text-foreground" disabled={finalizing || cancelling} title="Delete this call and start over">
           <RotateCcw className="w-4 h-4 mr-2" />Restart
         </Button>
-        <MeetingLiveTranscript audio={liveAudio} meetingId={call.id} />
+        <MeetingLiveTranscript audio={liveAudio} meetingId={call.id} transcript={liveTranscript} />
       </footer>
       <AddCallAudioDialog open={audioGuideOpen} onOpenChange={setAudioGuideOpen} onRequest={addSystemAudio} />
     </div>
