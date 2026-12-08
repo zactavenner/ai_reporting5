@@ -213,14 +213,11 @@ export default function ClientDetail() {
   const sheetId = (settings as any)?.metrics_sheet_id as string | undefined;
   const sheetGid = (settings as any)?.metrics_sheet_gid as string | undefined;
   const sheetMappingRaw = (settings as any)?.metrics_sheet_mapping as Record<string, any> | undefined;
-  // New shape: { tabs: {...}, columns: { field -> header } }. Legacy shape was
-  // a flat field->header map. Honor both so CPL/calls/funded/ad-perf metrics
-  // route to the configured columns either way.
-  const sheetMapping: Record<string, string> | undefined = sheetMappingRaw?.columns && typeof sheetMappingRaw.columns === 'object'
-    ? (sheetMappingRaw.columns as Record<string, string>)
-    : (sheetMappingRaw && !('tabs' in sheetMappingRaw) && !('columns' in sheetMappingRaw)
-      ? (sheetMappingRaw as Record<string, string>)
-      : undefined);
+  // Pass both tab and column mappings. Tab mappings keep each KPI anchored to
+  // its authoritative record tab (for example Leads vs Meta's FB Spend leads).
+  const sheetMapping = sheetMappingRaw && typeof sheetMappingRaw === 'object'
+    ? sheetMappingRaw
+    : undefined;
   const sheetDefault = ((settings as any)?.metrics_source_default as 'sheet' | 'database') || 'database';
   const hasSheet = !!sheetId;
   const { source: metricsSource, setSource: setMetricsSource } = useMetricsSourcePreference(

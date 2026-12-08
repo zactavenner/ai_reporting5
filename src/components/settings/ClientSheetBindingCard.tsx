@@ -17,8 +17,11 @@ const MASTER_TEMPLATE_URL =
 const KPI_TABS: { key: string; label: string; hint: string }[] = [
   { key: 'kpi_scorecard', label: 'KPI Scorecard (totals)', hint: 'e.g. SCORECARD-26' },
   { key: 'leads', label: 'Leads', hint: 'e.g. Leads' },
+  { key: 'bad_leads', label: 'Bad / Spam Leads', hint: 'e.g. Bad Leads' },
   { key: 'discovery_calls', label: 'Discovery Calls', hint: 'e.g. Discovery Call' },
+  { key: 'showed_calls', label: 'Discovery Call Outcomes', hint: 'e.g. Discovery Call Outcomes' },
   { key: 'reconnect_calls', label: 'Reconnect Calls', hint: 'e.g. Reconnect Call' },
+  { key: 'reconnect_showed', label: 'Reconnect Call Outcomes', hint: 'e.g. Reconnect Call Showed' },
   { key: 'commitments', label: 'Commitments', hint: 'e.g. Committed Investors' },
   { key: 'funded_investors', label: 'Funded Investors', hint: 'e.g. Funded Investors' },
   { key: 'ad_spend', label: 'Ad Spend / Daily', hint: 'e.g. Ads or Daily Spend' },

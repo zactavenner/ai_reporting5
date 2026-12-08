@@ -13,6 +13,8 @@ export interface SheetMetricsResult {
   tabsUsed?: string[];
   tabsSkipped?: { title: string; reason: string }[];
   tabsBreakdown?: TabBreakdown[];
+  sourceTabs?: Record<string, string>;
+  mappingWarnings?: string[];
 }
 
 export interface TabBreakdown {
@@ -44,7 +46,7 @@ export function useSheetMetrics(
   gid: string | undefined | null,
   startDate?: string,
   endDate?: string,
-  mapping?: Record<string, string> | null,
+  mapping?: Record<string, any> | null,
 ) {
   return useQuery<SheetMetricsResult>({
     queryKey: ['sheet-metrics', clientId, sheetId, gid, startDate, endDate, mapping],

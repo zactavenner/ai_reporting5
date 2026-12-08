@@ -48,12 +48,10 @@ export function useSheetClientMetrics(
       const parsed = parseSheetUrl(url);
       if (!parsed) return null;
       const mappingRaw = (settings[id] as any)?.metrics_sheet_mapping as Record<string, any> | undefined;
-      const mapping: Record<string, string> | undefined = mappingRaw?.columns && typeof mappingRaw.columns === 'object'
-        ? (mappingRaw.columns as Record<string, string>)
-        : undefined;
+      const mapping = mappingRaw && typeof mappingRaw === 'object' ? mappingRaw : undefined;
       return { id, sheet_id: parsed.sheet_id, gid: parsed.gid, mapping };
     })
-    .filter((t) => !!t) as { id: string; sheet_id: string; gid?: string; mapping?: Record<string, string> }[];
+    .filter((t) => !!t) as { id: string; sheet_id: string; gid?: string; mapping?: Record<string, any> }[];
 
   const queries = useQueries({
     queries: targets.map((t) => ({

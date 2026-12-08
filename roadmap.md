@@ -1,3 +1,8 @@
+# Roadmap — Sheet reporting accuracy (requested Dec 8)
+- [x] Make mapped client-sheet KPI tabs authoritative and sum same-day campaign rows.
+- [x] Verify AMT Ad Spend, Leads, Calls, Showed, Committed and Funded against its scorecard.
+- [x] Check the shared reader against Newgard's standard-template sheet and verify all six November totals.
+
 # Roadmap — Setter rebuild (molded from PPS - Setting)
 
 # Meeting live transcription

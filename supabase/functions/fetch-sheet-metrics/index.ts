@@ -1,3 +1,11 @@
+import {
+  emptySheetDaily,
+  mergeSheetMetricParts,
+  resolveSheetTabMapping,
+  splitSheetMetricMapping,
+  type SheetDailyMetric,
+} from '../_shared/sheetMetricAggregation.ts';
+
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
@@ -84,23 +92,7 @@ async function fetchWithRetry(url: string, init: RequestInit, attempts = 4, dead
 }
 
 
-interface DailyMetric {
-  date: string;
-  ad_spend: number;
-  impressions: number;
-  clicks: number;
-  ctr: number;
-  leads: number;
-  spam_leads: number;
-  calls: number;
-  showed_calls: number;
-  commitments: number;
-  commitment_dollars: number;
-  funded_investors: number;
-  funded_dollars: number;
-  reconnect_calls: number;
-  reconnect_showed: number;
-}
+type DailyMetric = SheetDailyMetric;
 
 const FIELD_ALIASES: Record<string, string[]> = {
   date: ['date', 'day', 'current date', 'lead date', 'date created', 'created at', 'created', 'submitted', 'submission date', 'submitted at', 'timestamp', 'booked date', 'call date', 'funded date', 'commit date'],
@@ -340,15 +332,7 @@ function inferRecordMetric(title: string): keyof DailyMetric | null {
   return null;
 }
 
-function emptyDaily(date: string): DailyMetric {
-  return {
-    date, ad_spend: 0, impressions: 0, clicks: 0, ctr: 0,
-    leads: 0, spam_leads: 0, calls: 0, showed_calls: 0,
-    commitments: 0, commitment_dollars: 0,
-    funded_investors: 0, funded_dollars: 0,
-    reconnect_calls: 0, reconnect_showed: 0,
-  };
-}
+const emptyDaily = emptySheetDaily;
 
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') {
@@ -362,7 +346,8 @@ Deno.serve(async (req) => {
     if (!GOOGLE_SHEETS_API_KEY) throw new Error('GOOGLE_SHEETS_API_KEY not configured');
 
     const body = await req.json().catch(() => ({}));
-    const { sheet_id, gid, range, mapping, start_date, end_date, action } = body || {};
+    const { sheet_id, gid, range, mapping, tab_mapping, start_date, end_date, action } = body || {};
+    const { columns: columnMapping, tabs: tabMapping } = splitSheetMetricMapping(mapping, tab_mapping);
 
     if (!sheet_id || typeof sheet_id !== 'string') {
       return new Response(JSON.stringify({ error: 'sheet_id required' }), {
@@ -432,7 +417,7 @@ Deno.serve(async (req) => {
     // Coalesce + cache the full parsed payload by sheet+gid (independent of
     // start/end so current+prior period calls hit one fetch). Date filter and
     // aggregation are applied below from the cached parsed `daily`.
-    const cacheKey = `${sheet_id}::${gid ?? ''}::${range ?? ''}::${mapping ? JSON.stringify(mapping) : ''}`;
+    const cacheKey = `${sheet_id}::${gid ?? ''}::${range ?? ''}::${JSON.stringify(columnMapping)}::${JSON.stringify(tabMapping)}`;
     const now = Date.now();
     let baseParsed: { sheetTitle: string; daily: DailyMetric[]; layout: 'column-major' | 'row-major'; fetchedAt: string } | null = null;
     const cached = parsedCache.get(cacheKey);
@@ -552,21 +537,23 @@ Deno.serve(async (req) => {
           // Split: daily-metric parsing only consumes the non-disposition tabs.
           const dispositionSet = new Set(dispositionTitles);
           const fetchedForDaily = fetched.filter((f) => !dispositionSet.has(f.title));
+          const effectiveTabMapping = resolveSheetTabMapping(
+            fetchedForDaily.map((tab) => tab.title),
+            tabMapping,
+          );
 
-          // 3. Parse each tab and merge daily metrics by date.
-          // De-dupe strategy: take MAX per (date, metric) across tabs so that
-          // overlapping tabs (e.g. a "Q1" sheet and a "2025" sheet) don't
-          // double-count, while dates that exist in only one tab still flow.
-          const mergedByDate: Record<string, DailyMetric> = {};
+          // 3. Parse each tab, then sum same-day rows within each tab before
+          // de-duplicating across tabs. Explicit KPI tab mappings are enforced
+          // by mergeSheetMetricParts so unrelated tabs cannot inflate a metric.
           let layout: 'column-major' | 'row-major' = 'column-major';
           const tabsUsed: string[] = [];
-          const partsByTab: { title: string; daily: DailyMetric[] }[] = [];
+          const rawPartsByTab: { title: string; daily: DailyMetric[] }[] = [];
           // Lowest "Capital to Deploy" value across the Leads tab(s). Used as
           // pipelineValue if present. We track the minimum non-zero positive
           // value because the user explicitly wants the lowest.
           let capitalToDeployMin: number | null = null;
           for (const { title, rows } of fetchedForDaily) {
-            let part: DailyMetric[] = parseColumnMajor(rows, mapping);
+            let part: DailyMetric[] = parseColumnMajor(rows, columnMapping);
             let layoutForTab: 'column-major' | 'row-major' = 'column-major';
             if (part.length === 0 && rows.length >= 2) {
               layoutForTab = 'row-major';
@@ -578,7 +565,7 @@ Deno.serve(async (req) => {
                 }
               }
               const headerRow = (rows[headerRowIdx] || []).map((c) => String(c ?? ''));
-              const headerMap = buildHeaderMap(headerRow, mapping);
+              const headerMap = buildHeaderMap(headerRow, columnMapping);
               // Only treat as a daily-metrics tab if the header has a date column
               // AND at least 2 known metric columns. This excludes per-record
               // export tabs that happen to have a "Date" column (e.g. "[FOR EXPORT]")
@@ -730,27 +717,9 @@ Deno.serve(async (req) => {
               continue;
             }
             tabsUsed.push(title);
-            partsByTab.push({ title, daily: part });
-            for (const d of part) {
-              const acc = mergedByDate[d.date];
-              if (!acc) { mergedByDate[d.date] = { ...d }; continue; }
-              acc.ad_spend = Math.max(acc.ad_spend, d.ad_spend);
-              acc.impressions = Math.max(acc.impressions, d.impressions);
-              acc.clicks = Math.max(acc.clicks, d.clicks);
-              acc.leads = Math.max(acc.leads, d.leads);
-              acc.spam_leads = Math.max(acc.spam_leads, d.spam_leads);
-              acc.calls = Math.max(acc.calls, d.calls);
-              acc.showed_calls = Math.max(acc.showed_calls, d.showed_calls);
-              acc.commitments = Math.max(acc.commitments, d.commitments);
-              acc.commitment_dollars = Math.max(acc.commitment_dollars, d.commitment_dollars);
-              acc.funded_investors = Math.max(acc.funded_investors, d.funded_investors);
-              acc.funded_dollars = Math.max(acc.funded_dollars, d.funded_dollars);
-              acc.reconnect_calls = Math.max(acc.reconnect_calls, d.reconnect_calls);
-              acc.reconnect_showed = Math.max(acc.reconnect_showed, d.reconnect_showed);
-              acc.ctr = acc.impressions > 0 ? (acc.clicks / acc.impressions) * 100 : 0;
-            }
+            rawPartsByTab.push({ title, daily: part });
           }
-          const daily: DailyMetric[] = Object.values(mergedByDate).sort((a, b) => a.date.localeCompare(b.date));
+          const { daily, partsByTab } = mergeSheetMetricParts(rawPartsByTab, effectiveTabMapping);
 
           // ---- Investor Profile / Lead Disposition row scan -----------------
           // Walk lead-style and disposition-style tabs to extract per-lead
@@ -803,6 +772,10 @@ Deno.serve(async (req) => {
             partsByTab,
             pipelineValue: capitalToDeployMin || 0,
             leadRows,
+            sourceTabs: effectiveTabMapping,
+            mappingWarnings: Object.entries(effectiveTabMapping)
+              .filter(([key, title]) => key !== 'kpi_scorecard' && !partsByTab.some((part) => part.title === title))
+              .map(([, title]) => `Mapped tab "${title}" has no usable dated rows; its mapped KPI is reported as zero.`),
             fetchedAt: new Date().toISOString(),
           };
           parsedCache.set(cacheKey, { at: Date.now(), payload });
@@ -984,6 +957,8 @@ Deno.serve(async (req) => {
       tabsUsed: (baseParsed as any).tabsUsed ?? [],
       tabsSkipped: (baseParsed as any).tabsSkipped ?? [],
       tabsBreakdown,
+      sourceTabs: (baseParsed as any).sourceTabs ?? {},
+      mappingWarnings: (baseParsed as any).mappingWarnings ?? [],
       investorBuckets,
     }), {
       headers: { ...corsHeaders, 'Content-Type': 'application/json' },
