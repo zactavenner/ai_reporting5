@@ -761,9 +761,17 @@ Deno.serve(async (req) => {
         const clientById = new Map((clientRows || []).map((c: any) => [c.id, c]));
         const guestByClient = new Map((guestRows || []).map((g: any) => [g.client_id, g]));
 
+        const excluded = new Set<string>(
+          Array.isArray(body?.exclude_client_ids) ? body.exclude_client_ids.map((x: unknown) => String(x)) : [],
+        );
         const results: any[] = [];
         for (const row of settingsRows || []) {
           const client = clientById.get(row.client_id);
+          if (excluded.has(row.client_id)) {
+            // Explicitly excluded (e.g. legacy clients): never touched by a rollout.
+            results.push({ client_id: row.client_id, client_name: client?.name || 'Unknown client', client_status: client?.status || null, excluded: true, enabled: !!guestByClient.get(row.client_id)?.enabled, blockers: ['excluded'] });
+            continue;
+          }
           const name = client?.name || 'Unknown client';
           let calendarId: string | null = row.ghl_calendar_id || null;
           let calendarName: string | null = row.ghl_calendar_name || null;
