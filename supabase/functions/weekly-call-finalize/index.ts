@@ -106,12 +106,15 @@ serve(async (req) => {
     let summary = "";
     let title = "";
     let proposedTasks: Array<{ title: string; assignee?: string; priority?: string }> = [];
-    const hasSource = transcript || recapNotes || winsText;
+    const hasSource = transcript || liveTranscript || recapNotes || winsText;
     if (hasSource) {
       const contextBlock = [
         winsText ? `WINS:\n${winsText}` : "",
         recapNotes ? `FACILITATOR RECAP NOTES (authoritative — reflect these in the summary and tasks):\n${recapNotes}` : "",
-        transcript ? `TRANSCRIPT:\n${transcript.slice(0, 18000)}` : "",
+        liveTranscript ? `LIVE TRANSCRIPT (timestamped captions, primary source):\n${liveTranscript.slice(-14000)}` : "",
+      transcript && transcript !== liveTranscript
+        ? `RECORDING TRANSCRIPT${liveTranscript ? " (supplement)" : ""}:\n${transcript.slice(0, liveTranscript ? 6000 : 18000)}`
+        : "",
       ].filter(Boolean).join("\n\n");
 
       // Summary
@@ -140,7 +143,7 @@ serve(async (req) => {
       try {
         const taskRes = await callOpenRouterJSON<{ tasks: Array<{ title: string; priority?: string }> }>([
           { role: "system", content: 'Extract action items from a weekly client call. Return strict JSON: {"tasks":[{"title":"...","priority":"low|medium|high"}]}. Prioritize items explicitly listed in FACILITATOR RECAP NOTES, then transcript-derived actions. Only concrete owner-actionable tasks. Max 10.' },
-          { role: "user", content: contextBlock },
+          { role: "user", content: (summary ? `SUMMARY:\n${summary}\n\n` : "") + contextBlock },
         ], { models: SUMMARY_MODELS, temperature: 0.1, max_tokens: 800 });
         proposedTasks = Array.isArray(taskRes.data?.tasks) ? taskRes.data.tasks.slice(0, 10) : [];
       } catch (e) {

@@ -109,7 +109,10 @@ serve(async (req) => {
       winsText ? `WINS:\n${winsText}` : "",
       commitmentsText ? `COMMITMENTS:\n${commitmentsText}` : "",
       reviewedText ? `CLIENTS WALKED:\n${reviewedText}` : "",
-      transcript ? `TRANSCRIPT:\n${transcript.slice(0, 18000)}` : "",
+      liveTranscript ? `LIVE TRANSCRIPT (timestamped captions, primary source):\n${liveTranscript.slice(-14000)}` : "",
+      transcript && transcript !== liveTranscript
+        ? `RECORDING TRANSCRIPT${liveTranscript ? " (supplement)" : ""}:\n${transcript.slice(0, liveTranscript ? 6000 : 18000)}`
+        : "",
     ].filter(Boolean).join("\n\n");
 
     let summary = "";
@@ -143,7 +146,7 @@ serve(async (req) => {
           per_client_notes?: Record<string, string>;
         }>([
           { role: "system", content: 'Extract action items and per-client notes from a daily agency huddle transcript. Return strict JSON: {"tasks":[{"title":"short imperative action","priority":"low|medium|high","client_id":"<uuid or null>","assignee":"team member name or empty"}], "per_client_notes": {"<client_id>": "1-2 sentence status note"}}. Write a per_client_notes entry for EVERY client from the list that was discussed in the transcript. Include every follow-up someone said they would do, or that was asked of someone (check, fix, send, call, update, launch, pause). Max 20 tasks. Only use client_ids from the provided list.' },
-          { role: "user", content: `KNOWN CLIENT IDS:\n${clientList}\n\n${contextBlock}` },
+          { role: "user", content: `KNOWN CLIENT IDS:\n${clientList}\n\n${summary ? `SUMMARY:\n${summary}\n\n` : ""}${contextBlock}` },
         ], { models: SUMMARY_MODELS, temperature: 0.1, max_tokens: 3000 });
         proposedTasks = Array.isArray(taskRes.data?.tasks) ? taskRes.data.tasks.slice(0, 20) : [];
         console.log(`task extract: ${proposedTasks.length} tasks, ${Object.keys(taskRes.data?.per_client_notes || {}).length} client notes`);
