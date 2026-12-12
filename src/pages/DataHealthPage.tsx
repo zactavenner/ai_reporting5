@@ -7,6 +7,7 @@ import { Badge } from '@/components/ui/badge';
 import { Loader2, RefreshCw, AlertCircle, CheckCircle2, PlayCircle, Save } from 'lucide-react';
 import { toast } from 'sonner';
 import { formatDistanceToNow } from 'date-fns';
+import { dashboardAuthHeaders } from '@/lib/dashboardAuthHeaders';
 
 const sb = supabase as any;
 
@@ -52,6 +53,19 @@ export default function DataHealthPage() {
   const [rows, setRows] = useState<HealthRow[]>([]);
   const [runs, setRuns] = useState<RunRow[]>([]);
   const [syncing, setSyncing] = useState(false);
+  const [checkingMeta, setCheckingMeta] = useState(false);
+  const [metaHealth, setMetaHealth] = useState<any[]>([]);
+  async function checkMeta() {
+    setCheckingMeta(true);
+    try {
+      const { data, error } = await supabase.functions.invoke('meta-reporting-health', {
+        headers: dashboardAuthHeaders(), body: { from: date, to: date },
+      });
+      if (error) throw error;
+      setMetaHealth(data.results || []);
+    } catch { toast.error('Meta access check failed. Sign in as an administrator and try again.'); }
+    finally { setCheckingMeta(false); }
+  }
   const [runningRow, setRunningRow] = useState<string | null>(null);
   const [date, setDate] = useState<string>(() => {
     const d = new Date(); d.setUTCDate(d.getUTCDate() - 1);
@@ -91,6 +105,7 @@ export default function DataHealthPage() {
     if (clientId) setRunningRow(clientId); else setSyncing(true);
     try {
       const { data, error } = await supabase.functions.invoke('sync-meta-ad-spend', {
+        headers: dashboardAuthHeaders(),
         body: { mode: 'manual', date, ...(clientId ? { client_id: clientId } : {}) },
       });
       if (error) throw error;
@@ -117,7 +132,7 @@ export default function DataHealthPage() {
       <div className="flex items-center justify-between">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">Data Health</h1>
-          <p className="text-sm text-muted-foreground">Meta ad spend pipeline · Supabase + Google Sheets mirror</p>
+          <p className="text-sm text-muted-foreground">Meta ad spend pipeline · Lovable Cloud + Google Sheets mirror</p>
         </div>
         <Button variant="outline" size="sm" onClick={load} disabled={loading}>
           <RefreshCw className={`h-4 w-4 mr-2 ${loading ? 'animate-spin' : ''}`} /> Refresh
@@ -138,6 +153,18 @@ export default function DataHealthPage() {
           <div className={`text-2xl font-semibold mt-1 ${summary.err > 0 ? 'text-red-600' : ''}`}>{summary.err}</div>
         </Card>
       </div>
+
+      <Card className="p-4 space-y-3">
+        <div className="flex justify-between items-center gap-3">
+          <div><div className="font-medium">Meta reporting access</div>
+          <p className="text-xs text-muted-foreground">Checks the selected date without changing reports. Failed access means unavailable, never zero spend.</p></div>
+          <Button variant="outline" onClick={checkMeta} disabled={checkingMeta}>{checkingMeta ? 'Checking…' : 'Check Meta access'}</Button>
+        </div>
+        {metaHealth.map(client => <div key={client.client_id} className="text-sm border-t pt-2">
+          <span className="font-medium">{client.client_name}</span> · {client.complete ? 'Accessible' : 'Unavailable — authorization or account access required'}
+          {client.accounts.map((account:any) => <p key={account.account_id} className="text-xs text-muted-foreground">{account.account_name || 'Mapped Meta account'} · {account.source === 'meta_connection' ? 'Zac’s Meta connection' : account.source || 'No working source'} · {account.state} · {account.expiry_state === 'expires_soon' ? 'Credential expires within seven days' : account.expiry_state === 'unknown' ? 'Expiry not verified' : account.expiry_state || ''} {account.message || ''}</p>)}
+        </div>)}
+      </Card>
 
       <Card className="p-4 space-y-3">
         <div className="flex items-center justify-between gap-3 flex-wrap">

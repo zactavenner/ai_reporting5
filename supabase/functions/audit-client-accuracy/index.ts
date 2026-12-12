@@ -1,16 +1,14 @@
 // Audit client accuracy — compares Meta + GHL source-of-truth vs our DB.
 // Writes rows to client_audit_reports + client_audit_findings and optionally
 // enqueues backfill syncs when variance exceeds thresholds.
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
-
-const corsHeaders = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
-};
-
-const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
-const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
-const META_TOKEN = Deno.env.get("META_SHARED_ACCESS_TOKEN") || "";
+import { createClient } from 'npm:@supabase/supabase-js@2';
+import { corsHeaders as sdkCors } from 'npm:@supabase/supabase-js@2/cors';
+import { authorizeOperator } from '../_shared/operatorAuth.ts';
+import { createMetaReportingReader } from '../_shared/metaReporting.ts';
+import { completeMetaPages, completeReportRows, metaLeadCount, reportingRemediationAllowed } from '../_shared/reportingIntegrity.ts';
+const corsHeaders = { ...sdkCors, 'Access-Control-Allow-Headers': `${sdkCors['Access-Control-Allow-Headers']}, x-dashboard-token` };
+const SUPABASE_URL = Deno.env.get('SUPABASE_URL')!;
+const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
 
 const THRESHOLDS = { info: 2, warning: 5, failure: 10 }; // percent
 
@@ -51,40 +49,35 @@ async function fetchJson(url: string, init?: RequestInit): Promise<any> {
 // ---------- Meta ad stats ----------
 async function auditMeta(sb: any, client: any, start: string, end: string): Promise<Finding[]> {
   const findings: Finding[] = [];
-  const adAccountId = client.meta_ad_account_id;
-  if (!adAccountId || !META_TOKEN) {
-    findings.push({
-      category: "ads", metric: "config", expected: null, actual: null, variance_pct: null,
-      severity: "info", message: "Meta ad account or token not configured",
-    });
+  let metaSpend = 0, metaImpr = 0, metaClicks = 0, metaLeads = 0;
+  let dbSpend = 0, dbImpr = 0, dbClicks = 0, dbLeads = 0;
+  try {
+    const reader = await createMetaReportingReader(sb, client, 'audit-client-accuracy');
+    if (!reader.accounts.length) throw new Error('No mapped Meta account');
+    for (const id of reader.accounts) {
+      const url = new URL(`https://graph.facebook.com/v21.0/act_${id}/insights`);
+      url.searchParams.set('time_range', JSON.stringify({ since: start, until: end }));
+      url.searchParams.set('fields', 'campaign_id,spend,impressions,clicks,actions');
+      url.searchParams.set('level', 'campaign'); url.searchParams.set('limit', '500');
+      const rows = await completeMetaPages(url, u => reader.fetch(u));
+      for (const row of rows) {
+        metaSpend += Number(row.spend || 0); metaImpr += Number(row.impressions || 0);
+        metaClicks += Number(row.clicks || 0); metaLeads += metaLeadCount(row.actions);
+      }
+    }
+    const db = await completeReportRows(() => sb.from('ad_spend_daily')
+      .select('spend,impressions,clicks,leads').eq('client_id', client.id)
+      .in('ad_account_id', reader.accounts.flatMap(id => [id, `act_${id}`]))
+      .gte('date', start).lte('date', end).order('id'));
+    for (const row of db) {
+      dbSpend += Number(row.spend || 0); dbImpr += Number(row.impressions || 0);
+      dbClicks += Number(row.clicks || 0); dbLeads += Number(row.leads || 0);
+    }
+  } catch {
+    findings.push({category:'ads', metric:'api', expected:null, actual:null, variance_pct:null,
+      severity:'failure', message:'Meta reporting source unavailable or incomplete; verified history preserved'});
     return findings;
   }
-  const url = new URL(`https://graph.facebook.com/v20.0/act_${adAccountId}/insights`);
-  url.searchParams.set("time_range", JSON.stringify({ since: start, until: end }));
-  url.searchParams.set("fields", "spend,impressions,clicks,actions");
-  url.searchParams.set("level", "account");
-  url.searchParams.set("access_token", META_TOKEN);
-  const r = await fetchJson(url.toString());
-  if (!r.ok) {
-    findings.push({ category: "ads", metric: "api", expected: null, actual: null, variance_pct: null, severity: "failure", message: `Meta API error: ${JSON.stringify(r.body).slice(0, 200)}` });
-    return findings;
-  }
-  const row = r.body?.data?.[0] || {};
-  const metaSpend = Number(row.spend || 0);
-  const metaImpr = Number(row.impressions || 0);
-  const metaClicks = Number(row.clicks || 0);
-  const metaLeads = Number((row.actions || []).find((a: any) => a.action_type === "lead")?.value || 0);
-
-  const { data: db } = await sb
-    .from("meta_ad_daily_insights")
-    .select("spend,impressions,clicks,leads")
-    .eq("client_id", client.id)
-    .gte("date", start)
-    .lte("date", end);
-  const dbSpend = (db || []).reduce((s: number, r: any) => s + Number(r.spend || 0), 0);
-  const dbImpr = (db || []).reduce((s: number, r: any) => s + Number(r.impressions || 0), 0);
-  const dbClicks = (db || []).reduce((s: number, r: any) => s + Number(r.clicks || 0), 0);
-  const dbLeads = (db || []).reduce((s: number, r: any) => s + Number(r.leads || 0), 0);
 
   const push = (metric: string, exp: number, act: number) => {
     const { sev, pct } = severityFor(exp, act);
@@ -299,19 +292,22 @@ Deno.serve(async (req) => {
   let body: any = {};
   try { body = await req.json(); } catch (_) {}
   const cadence = body.cadence || "manual";
-  const autoRemediate = body.auto_remediate !== false;
+  const auth = await authorizeOperator(req, sb, createClient, body);
+  if (!auth.ok) return new Response(JSON.stringify({ error: auth.error }), { status: auth.status, headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+  // Comparisons never establish independently verified repair evidence.
+  const autoRemediate = false;
 
   const end = body.end_date || ymd(new Date());
   const defaultDays = cadence === "monthly" ? 30 : cadence === "weekly" ? 7 : 2;
   const start = body.start_date || ymd(new Date(Date.now() - defaultDays * 86400000));
 
-  let q = sb.from("clients").select("id,name,ghl_api_key,ghl_location_id,meta_ad_account_id,status").eq("status", "active");
+  let q = sb.from("clients").select("id,name,ghl_api_key,ghl_location_id,meta_ad_account_id,meta_ad_account_ids,meta_access_token,meta_system_user_token,status").eq("status", "active");
   if (body.client_id) q = q.eq("id", body.client_id);
   const { data: clients } = await q;
   if (!clients?.length) return new Response(JSON.stringify({ error: "no clients" }), { status: 404, headers: { ...corsHeaders, "Content-Type": "application/json" } });
 
   const results: any[] = [];
-  for (const c of clients) {
+  for (const c of clients.filter(reportingRemediationAllowed)) {
     try { results.push({ client_id: c.id, name: c.name, ...(await auditOneClient(sb, c, cadence, start, end, autoRemediate)) }); }
     catch (e) { results.push({ client_id: c.id, name: c.name, error: String(e) }); }
   }

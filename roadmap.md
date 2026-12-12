@@ -1,3 +1,12 @@
+# Meta reconnection and historical follow-up (Dec 12)
+- [x] Confirm actual audit vs reporting credentials and sanctioned connection access.
+- [x] Unify account-scoped reporting/audit reads with bounded retries and preserve history on failure.
+- [x] Verify all 17 clients: 24/25 mapped accounts accessible, 16/17 complete; InjuryPro has one denied account.
+- [x] Apply and read back 139 positive spend corrections with exact Meta/sheet agreement and retained prior rows.
+- [ ] Finish audited positive campaign-spend backfill and independent readback.
+- [x] Check 15 public yearly reports against actual sheet totals and chart presence; PAVE/Clear Summit and private reports require existing sign-in.
+- [ ] Restore the denied InjuryPro mapped account (requires its Meta owner to grant ads_read); ordinary tokens work elsewhere, IWP uses Zac’s authorized connection.
+
 # Roadmap — All-active-client historical integrity (Dec 12)
 - [x] Audit live schema, source coverage, report readers, sync writers and scheduled reconciliation dynamically (21 active clients).
 - [x] Fix confirmed shared reporting defects and add regression tests (93 passing; deployed functions).
@@ -7,8 +16,8 @@
 - [x] Apply Zac's four exclusions to targeted audits/recalculation; reconcile the remaining 17 clients and check all 513 old auto_fixed flags against current rows.
 - [x] Apply 20 recent independently corroborated fields and 654 positive historical fields, retaining prior rows and reading back every corrected field.
 - [ ] Remaining historical corrections: independent sheet/canonical disagreement, inferred zeros, missing evidence and capital-only counts withheld.
-- [ ] Verify signed-in and public reports end to end: blocked by dashboard/public-link access; no password guesses or access changes.
-- [ ] Verify live Meta/CRM historical completeness for targeted clients: IWP invalidated login, InjuryPro permissions and intermittent CRM errors remain; the four excluded clients need no remediation.
+- [ ] Verify signed-in reports and the two protected public reports end to end: requires existing dashboard/PAVE/Clear Summit access; 15 public yearly reports checked.
+- [ ] Verify remaining live CRM historical completeness and disputed source dates; Meta live reads work on 24 of 25 mapped accounts, with one InjuryPro permission blocker. The four excluded clients need no remediation.
 
 # Roadmap — Sheet reporting accuracy (requested Dec 8)
 - [x] Make mapped client-sheet KPI tabs authoritative and sum same-day campaign rows.

@@ -178,7 +178,7 @@ export function preserveCapitalHistory(existing: any, input: { isFunded: boolean
 }
 
 /** Follow provider cursors completely, reject repeated cursors and failed/invalid pages. */
-export async function completeMetaPages(initial: URL, read: (url: URL) => Promise<Response>, identityField = 'campaign_id'): Promise<any[]> {
+export async function completeMetaPages(initial: URL, read: (url: URL) => Promise<Response>, identityField: string | string[] = 'campaign_id'): Promise<any[]> {
   const rows: any[] = [], seen = new Set<string>();
   let url: URL | null = initial;
   while (url) {
@@ -200,8 +200,9 @@ export async function completeMetaPages(initial: URL, read: (url: URL) => Promis
   }
   const unique = new Map<string, any>();
   for (const row of rows) {
-    if (!row[identityField]) throw new Error('Meta reporting identity missing');
-    const key = String(row[identityField]);
+    const fields = Array.isArray(identityField) ? identityField : [identityField];
+    if (fields.some(field => !row[field])) throw new Error('Meta reporting identity missing');
+    const key = JSON.stringify(fields.map(field => row[field]));
     if (unique.has(key) && JSON.stringify(unique.get(key)) !== JSON.stringify(row)) throw new Error('Conflicting Meta campaign pages');
     unique.set(key, row);
   }

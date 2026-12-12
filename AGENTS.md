@@ -16,3 +16,6 @@
 - Period charts group range-clipped daily rows and derive ratios from summed operands; why: weeks crossing a year boundary must retain their in-range events.
 - Targeted reporting audits/backfills filter through `reportingRemediationAllowed`, not ordinary reporting/ingestion; why: client exclusions must leave records intact without breaking global readers. Audit comparisons are not proof of repair and never set `auto_fixed` without independent evidence and readback.
 - Reporting reconciliation endpoints use `authorizeOperator` and SDK CORS plus the dashboard-token header; why: aggregate repair/audit writes require an admin or trusted service caller, never a publishable key alone.
+
+- Meta spend and accuracy audits use `_shared/metaReporting.ts` for mapped-account GETs, authorized-connection fallback, and bounded transient retries; credential failures preserve history and cannot trigger automatic remediation. Why: audit and production must verify the same scoped source without exposing credentials.
+- `meta-reporting-backfill` repairs positive campaign-day spend only after all mapped accounts and independent account/campaign grains agree, retains prior rows in `sync_logs`, defaults to dry-run, and never edits client sheets or CRM records. Why: historical repairs must be scoped and reversible without erasing missing evidence.

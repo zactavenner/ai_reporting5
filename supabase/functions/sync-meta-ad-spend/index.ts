@@ -5,8 +5,11 @@ import { completeMetaPages, metaLeadCount, reportingMetaAccounts } from '../_sha
 // client account is isolated in its own try/catch with a single retry, and
 // every attempt is logged to public.ad_spend_sync_runs so the Data Health
 // dashboard can surface stale or failing accounts.
-import { corsHeaders } from 'npm:@supabase/supabase-js@2/cors';
-import { legacyChain, resolveClientMetaToken, type MetaTokenHandle } from '../_shared/metaSystemToken.ts';
+import { corsHeaders as sdkCors } from 'npm:@supabase/supabase-js@2/cors';
+import { authorizeOperator } from '../_shared/operatorAuth.ts';
+import { z } from 'npm:zod@3';
+const corsHeaders = { ...sdkCors, 'Access-Control-Allow-Headers': `${sdkCors['Access-Control-Allow-Headers']}, x-dashboard-token` };
+import { createMetaReportingReader, metaExpiryState } from '../_shared/metaReporting.ts';
 import { createClient } from 'npm:@supabase/supabase-js@2';
 import { pickSpendSheetId } from '../_shared/spendSheetTarget.ts';
 
@@ -52,7 +55,7 @@ async function sheetsThrottle() {
 }
 
 
-type AccountRow = { client_id: string; client_name: string; ad_account_id: string; token: string; handle?: MetaTokenHandle };
+type AccountRow = { client_id: string; client_name: string; ad_account_id: string; reader: Awaited<ReturnType<typeof createMetaReportingReader>> };
 
 async function loadAccounts(sb: any, clientId?: string): Promise<AccountRow[]> {
   const q = sb.from('clients')
@@ -72,40 +75,25 @@ async function loadAccounts(sb: any, clientId?: string): Promise<AccountRow[]> {
   const { data: roster, error: rosterError } = await rq;
   if (rosterError) throw rosterError; // Unknown roster must not silently include excluded accounts.
 
-  const shared = Deno.env.get('META_SHARED_ACCESS_TOKEN') ?? '';
   const out: AccountRow[] = [];
   for (const c of data ?? []) {
-    const handle = await resolveClientMetaToken(sb, c.id, 'sync-meta-ad-spend', {
-      legacy: legacyChain([
-        ['system_user_legacy_column', c.meta_system_user_token],
-        ['client', c.meta_access_token],
-        ['master', shared],
-      ]),
-    });
-    const token = handle.token;
-    if (!token) continue;
+    const reader = await createMetaReportingReader(sb, c, 'sync-meta-ad-spend', { inspectExpiry: true });
     const seen = new Set<string>();
     const push = (aid?: string | null) => {
       if (!aid) return;
       const norm = String(aid).startsWith('act_') ? String(aid) : `act_${aid}`;
       if (seen.has(norm)) return;
       seen.add(norm);
-      out.push({ client_id: c.id, client_name: c.name, ad_account_id: norm, token, handle });
+      out.push({ client_id: c.id, client_name: c.name, ad_account_id: norm, reader });
     };
     for (const id of reportingMetaAccounts(c, roster || [])) push(id);
   }
   return out;
 }
 
-/** Uses the client's token handle (system user token with one user-token retry) when present. */
+/** Scoped reporting reads with bounded authorized credential fallback. */
 function metaAcctFetch(acct: AccountRow, url: URL): Promise<Response> {
-  const build = (t: string) => {
-    const u = new URL(url.toString());
-    u.searchParams.set('access_token', t);
-    return u.toString();
-  };
-  if (!acct.handle) return fetch(build(acct.token));
-  return acct.handle.fetch(build);
+  return acct.reader.fetch(url);
 }
 
 type CampaignRow = {
@@ -402,7 +390,13 @@ async function mirrorToSheet(
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
   try {
-    const body: Body = req.method === 'POST' ? await req.json().catch(() => ({})) : {};
+    const raw = req.method === 'POST' ? await req.json().catch(() => ({})) : {};
+    const parsed = z.object({ mode:z.enum(['daily','manual']).optional(),client_id:z.string().uuid().optional(),date:z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),days_back:z.number().int().min(0).max(30).optional() }).passthrough().safeParse(raw);
+    if (!parsed.success) return new Response(JSON.stringify({error:'invalid_input'}),{status:400,headers:{...corsHeaders,'Content-Type':'application/json'}});
+    const body: Body = parsed.data;
+    const authDb = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!);
+    const auth = await authorizeOperator(req, authDb, createClient, raw);
+    if (!auth.ok) return new Response(JSON.stringify({error:auth.error}),{status:auth.status,headers:{...corsHeaders,'Content-Type':'application/json'}});
     const mode = body.mode ?? 'manual';
 
     // Scheduled runs only fire at ~08:00 America/Los_Angeles. Platform spend
@@ -470,6 +464,8 @@ Deno.serve(async (req) => {
       ok: 0, failed: 0, total_rows: 0, sheet_ok: 0, sheet_failed: 0, sheet_skipped: 0,
     };
 
+    const failedAccounts = new Set<string>();
+    const failedSyncAccounts = new Set<string>();
     for (const date of dates) {
       for (const acct of accounts) {
         const { data: runIns } = await sb.from('ad_spend_sync_runs').insert({
@@ -481,11 +477,10 @@ Deno.serve(async (req) => {
 
         let rows: CampaignRow[] = [];
         let lastErr: string | null = null;
-        for (let attempt = 1; attempt <= 2; attempt++) {
-          try { rows = await fetchMetaInsights(acct, date); lastErr = null; break; }
-          catch (e) { lastErr = (e as Error).message; if (attempt === 1) await sleep(2000); }
-        }
+        try { rows = await fetchMetaInsights(acct, date); }
+        catch (e) { lastErr = (e as Error).message; }
         if (lastErr) {
+          failedAccounts.add(`${acct.client_id}:${acct.ad_account_id}`);
           summary.failed++;
           await sb.from('ad_spend_sync_runs').update({
             status: 'error', error_message: lastErr, finished_at: new Date().toISOString(),
@@ -507,6 +502,7 @@ Deno.serve(async (req) => {
         let written = 0;
         try { written = await upsertDaily(sb, acct, date, rows); }
         catch (e) {
+          failedSyncAccounts.add(`${acct.client_id}:${acct.ad_account_id}`);
           summary.failed++;
           await sb.from('ad_spend_sync_runs').update({
             status: 'error', error_message: `db upsert: ${(e as Error).message}`,
@@ -534,6 +530,7 @@ Deno.serve(async (req) => {
           summary.sheet_skipped++;
         }
 
+        if (sheetStatus === 'error') failedSyncAccounts.add(`${acct.client_id}:${acct.ad_account_id}`);
         const overall = sheetStatus === 'error' ? 'partial' : 'success';
         summary.ok++;
         summary.total_rows += written;
@@ -551,6 +548,22 @@ Deno.serve(async (req) => {
     // Any active client with Meta sync enabled that has no ad_spend_daily row
     // for yesterday gets one retry, then a logged discrepancy so Data Health
     // shows it before the 6 AM PST report window.
+    // Connection health is separate from metric values; authentication failure
+    // never updates spend or invents a last-success timestamp.
+    for (const cid of [...new Set(accounts.map(a => a.client_id))]) {
+      const group = accounts.filter(a => a.client_id === cid);
+      const sourceFailed = group.some(a => failedAccounts.has(`${cid}:${a.ad_account_id}`));
+      const failed = sourceFailed || group.some(a => failedSyncAccounts.has(`${cid}:${a.ad_account_id}`));
+      const expiry = group[0]?.reader.expiresAt;
+      await sb.from('integration_status').upsert({ client_id: cid, integration_name: 'meta_ads',
+        is_connected: !sourceFailed, last_sync_status: failed ? 'failed' : 'success',
+        last_error_message: failed ? 'Reporting sync incomplete; retained history and last success preserved' : metaExpiryState(expiry) === 'expires_soon' ? 'Meta reporting credential expires within seven days' : null,
+        updated_at: new Date().toISOString(),
+        ...(!failed ? { last_sync_at: new Date().toISOString() } : {}),
+        ...(expiry ? { token_expires_at: expiry } : {}),
+      }, { onConflict: 'client_id,integration_name' });
+    }
+    const failedClients = new Set(accounts.filter(a => failedAccounts.has(`${a.client_id}:${a.ad_account_id}`)).map(a => a.client_id));
     const watchdog: Array<{ client_id: string; client_name: string; recovered: boolean }> = [];
     if (mode === 'daily') {
       const yday = yesterdayISO();
@@ -559,7 +572,7 @@ Deno.serve(async (req) => {
         const { count } = await sb.from('ad_spend_daily')
           .select('id', { count: 'exact', head: true })
           .eq('client_id', cid).eq('date', yday);
-        if ((count ?? 0) > 0) continue;
+        if ((count ?? 0) > 0 || failedClients.has(cid)) continue;
 
         const clientAccts = accounts.filter((a) => a.client_id === cid);
         let recovered = 0;
