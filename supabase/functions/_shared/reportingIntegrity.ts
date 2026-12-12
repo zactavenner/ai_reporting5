@@ -1,3 +1,32 @@
+/** Targeted reconciliation only; normal client reporting and ingestion stay global. */
+export function reportingRemediationAllowed(client: { name: string }): boolean {
+  const name = client.name.trim().toLowerCase().replace(/®/g, '');
+  return !new Set(['downsteam fund', 'downstream fund', 'jj dental', 'northstrive', 'retireatlas.com']).has(name);
+}
+
+/** Compare only supported date/field pairs; missing source is never zero. */
+export function compareReportingDays(source: any[], stored: any[], fields: Record<string, string>) {
+  const sourceByDate = new Map(source.map(row => [row.date, row]));
+  const storedByDate = new Map(stored.map(row => [row.date, row]));
+  const dates = [...new Set([...sourceByDate.keys(), ...storedByDate.keys()])].sort();
+  const unknownDates: string[] = [];
+  const checks: Array<{ date: string; metric: string; expected: number; actual: number }> = [];
+  for (const date of dates) {
+    const canonical = sourceByDate.get(date), daily = storedByDate.get(date);
+    if (!canonical || !daily) { unknownDates.push(date); continue; }
+    let incomplete = false;
+    for (const [metric, column] of Object.entries(fields)) {
+      if (canonical[column] == null || daily[metric] == null
+        || !Number.isFinite(Number(canonical[column])) || !Number.isFinite(Number(daily[metric]))) {
+        incomplete = true; continue;
+      }
+      checks.push({ date, metric, expected: Number(canonical[column]), actual: Number(daily[metric]) });
+    }
+    if (incomplete) unknownDates.push(date);
+  }
+  return { checks, unknownDates };
+}
+
 /** Complete reads only: callers must never turn a failed page into a partial total. */
 export async function completeReportRows<T = any>(build: () => any, pageSize = 1000): Promise<T[]> {
   const rows: T[] = [];
@@ -20,12 +49,22 @@ export function shiftReportDate(date: string, days: number): string {
   return value.toISOString().slice(0, 10);
 }
 
+export function reportingCheckWindow(mode: string, now = new Date(), timezone = 'America/Los_Angeles') {
+  const endDate = shiftReportDate(reportDate(now, timezone), -1);
+  return { endDate, startDate: mode === 'weekly' ? shiftReportDate(endDate, -6)
+    : mode === 'monthly' ? endDate.slice(0, 7) + '-01' : endDate };
+}
+
 /** Canonical SQL already contains attendance verification and funding overrides.
  * CRM writers must NOT write marketing columns or delete existing historical rows.
  * A missing canonical day is unknown, not permission to zero out stored history.
  */
 export function canonicalCrmPatch(row: any) {
   if (!row?.client_id || !row?.date) throw new Error('Missing canonical client/date');
+  for (const key of ['leads_total','leads_bad','discovery_booked','discovery_eligible','discovery_showed',
+    'reconnect_booked','reconnect_showed','commitments','commitment_dollars','funded_count','funded_dollars']) {
+    if (row[key] == null || !Number.isFinite(Number(row[key]))) throw new Error(`Incomplete canonical metric: ${key}`);
+  }
   return {
     client_id: row.client_id, date: row.date,
     leads: Number(row.leads_total), spam_leads: Number(row.leads_bad), leads_created: Number(row.leads_total),
@@ -78,7 +117,8 @@ export async function materializeCanonicalCrm(sb: any, clientId: string, from: s
       const patch = canonicalCrmPatch(r);
       if (Object.values(patch).some((v) => typeof v === 'number' && !Number.isFinite(v))) throw new Error('Incomplete canonical metrics');
       // One account's success can never replace a multi-account historical total.
-      const completeSpend = includeSpend && accounts.length > 0 && Number(r.spend_rows) > 0 && accounts.every(id =>
+      const completeSpend = includeSpend && [r.spend,r.impressions,r.clicks].every(v => v != null && Number.isFinite(Number(v)))
+        && accounts.length > 0 && Number(r.spend_rows) > 0 && accounts.every(id =>
         runs.find(run => run.sync_date === r.date && String(run.ad_account_id).replace(/^act_/, '') === id)?.status === 'success');
       return { ...patch, ...(completeSpend ? {
         ad_spend: Number(r.spend), impressions: Number(r.impressions), clicks: Number(r.clicks),

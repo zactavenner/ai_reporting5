@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { canonicalCrmPatch, completeMetaPages, completeReportRows, historicalReduction, materializeCanonicalCrm, metaLeadCount, preserveCapitalHistory, reportDate, reportingMetaAccounts, shiftReportDate } from '../../supabase/functions/_shared/reportingIntegrity';
+import { canonicalCrmPatch, compareReportingDays, completeMetaPages, completeReportRows, historicalReduction, materializeCanonicalCrm, metaLeadCount, preserveCapitalHistory, reportDate, reportingCheckWindow, reportingMetaAccounts, reportingRemediationAllowed, shiftReportDate } from '../../supabase/functions/_shared/reportingIntegrity';
 
 const row = { client_id:'A',date:'2026-12-01',leads_total:2,leads_bad:0,discovery_booked:3,discovery_eligible:1,discovery_showed:1,reconnect_booked:0,reconnect_showed:0,commitments:1,commitment_dollars:50000,funded_count:0,funded_dollars:0 };
 function store(source: any[], old: any[], auditFails = false) {
@@ -29,12 +29,31 @@ function store(source: any[], old: any[], auditFails = false) {
   return {sb,state};
 }
 describe('reporting integrity', () => {
+  it.each(['Downsteam Fund', 'Downstream Fund', 'JJ Dental', 'NorthStrive®', 'retireatlas.com'])('leaves %s out of targeted remediation', name => {
+    expect(reportingRemediationAllowed({name})).toBe(false);
+  });
+  it('keeps AMT and dynamically discovered active clients eligible', () => {
+    expect(reportingRemediationAllowed({name:'AMT Capital Fund 3'})).toBe(true);
+    expect(reportingRemediationAllowed({name:'New active client'})).toBe(true);
+  });
+  it('marks missing evidence unknown and retains offsetting date-bucket discrepancies', () => {
+    const result = compareReportingDays([{date:'2026-12-01',leads_total:2},{date:'2026-12-02',leads_total:3}],
+      [{date:'2026-12-01',leads:3},{date:'2026-12-02',leads:2},{date:'2026-12-03',leads:9}], {leads:'leads_total'});
+    expect(result.unknownDates).toEqual(['2026-12-03']);
+    expect(result.checks.filter(r => r.expected !== r.actual)).toHaveLength(2);
+    expect(result.checks.reduce((s,r)=>s+r.expected-r.actual,0)).toBe(0);
+  });
   it('uses local midnight and DST-aware calendar dates', () => {
     expect(reportDate('2026-01-01T07:59:59Z')).toBe('2025-12-31');
     expect(reportDate('2026-01-01T08:00:00Z')).toBe('2026-01-01');
     expect(reportDate('2026-03-08T09:59:59Z')).toBe('2026-03-08');
     expect(reportDate('2026-03-08T10:00:00Z')).toBe('2026-03-08');
     expect(shiftReportDate('2026-03-08',1)).toBe('2026-03-09');
+  });
+  it('anchors monthly and weekly audit windows on the local yesterday, including month boundaries', () => {
+    expect(reportingCheckWindow('monthly',new Date('2026-12-01T00:00:00Z'))).toEqual({startDate:'2026-11-01',endDate:'2026-11-29'});
+    expect(reportingCheckWindow('monthly',new Date('2026-12-01T08:00:00Z'))).toEqual({startDate:'2026-11-01',endDate:'2026-11-30'});
+    expect(reportingCheckWindow('weekly',new Date('2026-03-09T07:00:00Z'))).toEqual({startDate:'2026-03-02',endDate:'2026-03-08'});
   });
   it('reads all pages and rejects an incomplete subsequent page', async () => {
     const build = () => ({ range: async (from: number) => from === 0 ? { data:[1,2],error:null } : {data:[3],error:null} });
@@ -47,6 +66,9 @@ describe('reporting integrity', () => {
     expect(patch.calls).toBe(3); expect(patch.showed_calls).toBe(1);
     expect(patch.commitment_dollars).toBe(50000); expect(patch.funded_dollars).toBe(0);
     expect(patch).not.toHaveProperty('ad_spend');
+  });
+  it('rejects an unknown canonical count instead of converting null to zero', () => {
+    expect(()=>canonicalCrmPatch({...row,leads_total:null})).toThrow('Incomplete canonical metric');
   });
   it('counts a Meta lead once when aliases overlap', () => {
     expect(metaLeadCount([{action_type:'lead',value:'12'},{action_type:'onsite_conversion.lead_grouped',value:'12'},{action_type:'leadgen.other',value:'12'}])).toBe(12);

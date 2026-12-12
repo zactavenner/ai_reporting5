@@ -1,10 +1,11 @@
-import { completeReportRows, materializeCanonicalCrm, reportDate, shiftReportDate } from '../_shared/reportingIntegrity.ts';
+import { compareReportingDays, completeReportRows, reportingCheckWindow, reportingRemediationAllowed } from '../_shared/reportingIntegrity.ts';
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { corsHeaders as sdkCorsHeaders } from 'npm:@supabase/supabase-js@2/cors';
+import { authorizeOperator } from '../_shared/operatorAuth.ts';
+import { z } from 'npm:zod@3';
 
-const corsHeaders = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
-};
+const corsHeaders = { ...sdkCorsHeaders,
+  'Access-Control-Allow-Headers': `${sdkCorsHeaders['Access-Control-Allow-Headers']}, x-dashboard-token` };
 
 interface Discrepancy {
   clientId: string;
@@ -25,12 +26,24 @@ Deno.serve(async (req) => {
   const supabaseKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
   const supabase = createClient(supabaseUrl, supabaseKey);
 
+  const input = await req.json().catch(() => ({}));
+  const auth = await authorizeOperator(req, supabase, createClient, input);
+  if (!auth.ok) return new Response(JSON.stringify(auth), { status: auth.status,
+    headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+  const parsed = z.object({mode:z.enum(['daily','weekly','monthly']).optional(),
+    startDate:z.string().date().optional(),endDate:z.string().date().optional()}).safeParse(input);
+  if (!parsed.success || Boolean(parsed.data.startDate) !== Boolean(parsed.data.endDate)
+    || (parsed.data.startDate && parsed.data.endDate && parsed.data.startDate > parsed.data.endDate)) {
+    return new Response(JSON.stringify({error:'Provide a valid mode and ordered startDate/endDate pair'}),
+      {status:400,headers:{...corsHeaders,'Content-Type':'application/json'}});
+  }
+
   let startDate: string;
   let endDate: string;
   let mode = "daily"; // daily | weekly | monthly
 
   try {
-    const body = await req.json();
+    const body = parsed.data;
     mode = body.mode || "daily";
 
     if (body.startDate && body.endDate) {
@@ -38,31 +51,16 @@ Deno.serve(async (req) => {
       endDate = body.endDate;
     } else if (mode === "weekly") {
       // Last 7 days
-      const end = new Date();
-      end.setUTCDate(end.getUTCDate() - 1);
-      const start = new Date(end);
-      start.setUTCDate(start.getUTCDate() - 6);
-      startDate = reportDate(start);
-      endDate = reportDate(end);
+      ({ startDate, endDate } = reportingCheckWindow(mode));
     } else if (mode === "monthly") {
       // Full current month up to yesterday
-      const end = new Date();
-      end.setUTCDate(end.getUTCDate() - 1);
-      const start = new Date(end.getUTCFullYear(), end.getUTCMonth(), 1);
-      startDate = reportDate(start);
-      endDate = reportDate(end);
+      ({ startDate, endDate } = reportingCheckWindow(mode));
     } else {
       // Default: yesterday only
-      const d = new Date();
-      d.setUTCDate(d.getUTCDate() - 1);
-      startDate = reportDate(d);
-      endDate = startDate;
+      ({ startDate, endDate } = reportingCheckWindow(mode));
     }
   } catch {
-    const d = new Date();
-    d.setUTCDate(d.getUTCDate() - 1);
-    startDate = reportDate(d);
-    endDate = startDate;
+    ({ startDate, endDate } = reportingCheckWindow(mode));
   }
 
   console.log(`[daily-accuracy-check] Mode: ${mode}, range: ${startDate} to ${endDate}`);
@@ -71,7 +69,7 @@ Deno.serve(async (req) => {
   const { data: clients, error: clientsError } = await supabase
     .from("clients")
     .select("id, name")
-    .in("status", ["active", "onboarding"]);
+    .eq("status", "active");
 
   if (clientsError || !clients) {
     return new Response(JSON.stringify({ success: false, error: "Failed to fetch clients" }), {
@@ -80,11 +78,12 @@ Deno.serve(async (req) => {
   }
 
   const discrepancies: Discrepancy[] = [];
-  let autoFixedClients = 0;
+  const autoFixedClients = 0; // Audit observations never prove a historical repair.
   const clientsNeedingFix: Set<string> = new Set();
 
   const unknownClients: Array<{ clientName: string; reason: string }> = [];
-  for (const client of clients) {
+  const targetedClients = clients.filter(reportingRemediationAllowed);
+  for (const client of targetedClients) {
     try {
       const [source, stored] = await Promise.all([
         completeReportRows(() => supabase.from('v_daily_funnel_day').select('*').eq('client_id', client.id)
@@ -96,32 +95,25 @@ Deno.serve(async (req) => {
         unknownClients.push({ clientName: client.name, reason: 'No canonical source days; stored history unchanged' });
         continue;
       }
-      const storedByDate = new Map(stored.map(row => [row.date, row]));
       const fields = { leads: 'leads_total', calls: 'discovery_booked', showed_calls: 'discovery_showed',
         reconnect_calls: 'reconnect_booked', reconnect_showed: 'reconnect_showed', commitments: 'commitments', funded_investors: 'funded_count' };
       const logs: any[] = [];
-      for (const row of source) {
-        const old = storedByDate.get(row.date);
-        if (!old) { clientsNeedingFix.add(client.id); continue; }
-        for (const [metric, column] of Object.entries(fields)) {
-          if (old[metric] == null || row[column] == null) continue; // Missing is unknown, not zero.
-          const expected = Number(row[column]), actual = Number(old[metric]);
-          if (expected === actual) continue;
-          clientsNeedingFix.add(client.id);
-          discrepancies.push({ clientId: client.id, clientName: client.name, date: row.date, metricType: metric, expected, actual, diff: expected - actual });
-          logs.push({ client_id: client.id, check_date: row.date, metric_type: metric,
-            expected_count: expected, actual_count: actual, discrepancy: expected - actual, auto_fixed: false });
-        }
+      const compared = compareReportingDays(source, stored, fields);
+      if (compared.unknownDates.length) unknownClients.push({ clientName: client.name,
+        reason: `${compared.unknownDates.length} dates have incomplete source/stored evidence; history unchanged` });
+      for (const { date, metric, expected, actual } of compared.checks) {
+        if (expected === actual) continue;
+        clientsNeedingFix.add(client.id);
+        discrepancies.push({ clientId: client.id, clientName: client.name, date, metricType: metric, expected, actual, diff: expected - actual });
+        logs.push({ client_id: client.id, check_date: date, metric_type: metric,
+          expected_count: expected, actual_count: actual, discrepancy: expected - actual, auto_fixed: false });
       }
       if (logs.length) {
         const { error } = await supabase.from('sync_accuracy_log').insert(logs);
         if (error) throw error;
       }
-      if (clientsNeedingFix.has(client.id)) {
-        const fixed = await materializeCanonicalCrm(supabase, client.id, startDate, endDate);
-        if (fixed.errors.length) unknownClients.push({ clientName: client.name, reason: fixed.errors.join('; ') });
-        else autoFixedClients++;
-      }
+      // Independent upstream evidence and retained previous values are required
+      // for a repair. A comparison against another local view is audit-only.
     } catch (error) {
       unknownClients.push({ clientName: client.name, reason: error instanceof Error ? error.message : String(error) });
     }
@@ -134,12 +126,16 @@ Deno.serve(async (req) => {
   return new Response(
     JSON.stringify({
       success: true,
+      auditOnly: true,
+      completeEvidence: unknownClients.length === 0,
       mode,
       startDate,
       endDate,
       discrepanciesFound: discrepancies.length,
       clientsWithIssues: clientsNeedingFix.size,
       autoFixedClients,
+      targetedClients: targetedClients.length,
+      excludedClients: clients.length - targetedClients.length,
       discrepancies,
       unknownClients,
     }),

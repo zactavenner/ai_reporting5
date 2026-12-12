@@ -1,5 +1,7 @@
 # Reporting 5.0 historical integrity audit
 
+**Superseded scope/status:** This is the original audit snapshot. Zac's clarified 17-client scope, subsequent verified repairs and current remaining differences are in [the follow-up](reporting-integrity-17-client-followup-2026-12-12.md). The four excluded clients require no targeted remediation.
+
 **Checked:** December 12, 2026. Historical window: January 1–December 11, 2026. Active roster was queried dynamically: **21 clients**.
 
 ## Result and limits

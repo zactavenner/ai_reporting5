@@ -1,10 +1,11 @@
-import { materializeCanonicalCrm } from '../_shared/reportingIntegrity.ts';
+import { materializeCanonicalCrm, reportingRemediationAllowed } from '../_shared/reportingIntegrity.ts';
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { corsHeaders as sdkCorsHeaders } from 'npm:@supabase/supabase-js@2/cors';
+import { authorizeOperator } from '../_shared/operatorAuth.ts';
+import { z } from 'npm:zod@3';
 
-const corsHeaders = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
-};
+const corsHeaders = { ...sdkCorsHeaders,
+  'Access-Control-Allow-Headers': `${sdkCorsHeaders['Access-Control-Allow-Headers']}, x-dashboard-token` };
 
 declare const EdgeRuntime: { waitUntil: (promise: Promise<any>) => void } | undefined;
 
@@ -45,14 +46,25 @@ Deno.serve(async (req) => {
   let body: any = {};
   try { body = await req.json(); } catch { /* defaults below */ }
 
+  const auth = await authorizeOperator(req, supabase, createClient, body);
+  if (!auth.ok) return new Response(JSON.stringify(auth), { status: auth.status,
+    headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+  const parsed = z.object({client_id:z.string().uuid().optional(),clientId:z.string().uuid().optional(),
+    start_date:z.string().date().optional(),startDate:z.string().date().optional(),
+    end_date:z.string().date().optional(),endDate:z.string().date().optional()}).safeParse(body);
+  if (!parsed.success) return new Response(JSON.stringify({error:'Invalid client or reporting dates'}),
+    {status:400,headers:{...corsHeaders,'Content-Type':'application/json'}});
+
   const clientId: string | null = body.client_id || body.clientId || null;
   const yesterday = addDays(laToday(), -1);
   const startDate: string = body.start_date || body.startDate || yesterday;
   const endDate: string = body.end_date || body.endDate || yesterday;
+  if (startDate > endDate) return new Response(JSON.stringify({error:'Start date must not follow end date'}),
+    {status:400,headers:{...corsHeaders,'Content-Type':'application/json'}});
 
   console.log(`[recalculate-daily-metrics] ${startDate} → ${endDate}, client: ${clientId || "all"}`);
 
-  let clientsQuery = supabase.from("clients").select("id, name").in("status", ["active", "onboarding"]);
+  let clientsQuery = supabase.from("clients").select("id, name").eq("status", "active");
   if (clientId) clientsQuery = supabase.from("clients").select("id, name").eq("id", clientId);
   const { data: clients, error: clientsError } = await clientsQuery;
 
@@ -62,17 +74,25 @@ Deno.serve(async (req) => {
     });
   }
 
+  const targetedClients = clients.filter(reportingRemediationAllowed);
+  const excludedClients = clients.filter(client => !reportingRemediationAllowed(client));
+  if (!targetedClients.length && excludedClients.length) return new Response(JSON.stringify({
+    success:true,skipped:true,reason:'Client excluded from targeted reporting remediation; records unchanged',
+    totalUpdated:0,excludedClients:excludedClients.map(client=>client.name),
+  }),{headers:{...corsHeaders,'Content-Type':'application/json'}});
+
   const doRecalc = async () => {
     const summary: Array<{ clientId: string; name: string; daysUpdated: number; errors: string[] }> = [];
 
-    for (const client of clients) {
+    for (const client of targetedClients) {
       const materialized = await materializeCanonicalCrm(supabase, client.id, startDate, endDate, true);
       summary.push({ clientId: client.id, name: client.name, ...materialized });
     }
 
     const totalUpdated = summary.reduce((s, c) => s + c.daysUpdated, 0);
     const totalErrors = summary.reduce((s, c) => s + c.errors.length, 0);
-    return { success: totalErrors === 0, summary, totalUpdated, totalErrors, startDate, endDate };
+    return { success: totalErrors === 0, summary, totalUpdated, totalErrors, startDate, endDate,
+      targetedClients:targetedClients.length,excludedClients:excludedClients.map(client=>client.name) };
   };
 
   const dayCount = Math.round(
@@ -84,7 +104,8 @@ Deno.serve(async (req) => {
     EdgeRuntime.waitUntil(doRecalc());
     return new Response(JSON.stringify({
       success: true, background: true,
-      message: `Recalculation started for ${clients.length} client(s) over ${dayCount} days (${startDate} → ${endDate})`,
+      message: `Recalculation started for ${targetedClients.length} client(s) over ${dayCount} days (${startDate} → ${endDate})`,
+      excludedClients:excludedClients.map(client=>client.name),
     }), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
   }
 

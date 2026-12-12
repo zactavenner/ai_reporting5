@@ -3,9 +3,12 @@
 - [x] Fix confirmed shared reporting defects and add regression tests (93 passing; deployed functions).
 - [x] Compare accessible sheets, including AMT; document every active client's status in docs/reporting-integrity-audit-2026-12-12.md.
 - [x] Apply the independently verified AMT September 21 calls-only repair with retained previous values; read back calls=4 and one audit.
-- [ ] Complete wider backfill: blocked by independent source/date disagreements, missing historical evidence and incomplete source coverage; no blind rebuild.
+- [x] Complete the evidence-backed positive historical backfill for the 17-client scope; retain previous values and verify every updated field.
+- [x] Apply Zac's four exclusions to targeted audits/recalculation; reconcile the remaining 17 clients and check all 513 old auto_fixed flags against current rows.
+- [x] Apply 20 recent independently corroborated fields and 654 positive historical fields, retaining prior rows and reading back every corrected field.
+- [ ] Remaining historical corrections: independent sheet/canonical disagreement, inferred zeros, missing evidence and capital-only counts withheld.
 - [ ] Verify signed-in and public reports end to end: blocked by dashboard/public-link access; no password guesses or access changes.
-- [ ] Verify live Meta/CRM historical completeness for every account: blocked by IWP invalidated login, InjuryPro permissions, JJ Dental CRM error and absent sources.
+- [ ] Verify live Meta/CRM historical completeness for targeted clients: IWP invalidated login, InjuryPro permissions and intermittent CRM errors remain; the four excluded clients need no remediation.
 
 # Roadmap — Sheet reporting accuracy (requested Dec 8)
 - [x] Make mapped client-sheet KPI tabs authoritative and sum same-day campaign rows.

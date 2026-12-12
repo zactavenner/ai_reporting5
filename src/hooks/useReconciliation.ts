@@ -1,6 +1,7 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { supabase } from '@/integrations/supabase/client';
 import { toast } from 'sonner';
+import { dashboardAuthHeaders, normalizeDashboardError } from '@/lib/dashboardAuthHeaders';
 
 export interface ReconciliationRun {
   id: string;
@@ -65,20 +66,12 @@ export function useRunReconciliation() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: async () => {
-      const projectId = import.meta.env.VITE_SUPABASE_PROJECT_ID;
-      const url = `https://${projectId}.supabase.co/functions/v1/run-reconciliation`;
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY}`,
-        },
+      const { data, error } = await supabase.functions.invoke('run-reconciliation', {
+        headers: dashboardAuthHeaders(), body: {},
       });
-      if (!res.ok) {
-        const body = await res.text();
-        throw new Error(body);
-      }
-      return res.json();
+      if (error) throw await normalizeDashboardError(error);
+      if (!data?.success) throw new Error(data?.error || 'Reconciliation did not complete');
+      return data;
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['reconciliation-runs'] });
