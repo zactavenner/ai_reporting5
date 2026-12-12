@@ -496,42 +496,22 @@ Deno.serve(async (req) => {
             tabsSkipped.push({ title: sheetTitle, reason: 'year/rollup tab — skipped' });
           }
           const fetched: { title: string; rows: any[][] }[] = [];
+          // One batch per eight tabs: failures reject the whole snapshot, never
+          // replace known-good cached history with an apparently successful partial.
           const CHUNK = 8;
           for (let i = 0; i < allTitles.length; i += CHUNK) {
-            if (Date.now() > deadline) {
-              // Out of time: keep what we have rather than letting the platform
-              // kill the request with IDLE_TIMEOUT and blank the dashboard.
-              for (const title of allTitles.slice(i)) tabsSkipped.push({ title, reason: 'time budget' });
-              console.warn(`[fetch-sheet-metrics] time budget reached, skipped ${allTitles.length - i} tab(s)`);
-              break;
-            }
+            if (Date.now() > deadline) throw new Error('Sheet snapshot incomplete: time budget exceeded');
             const batch = allTitles.slice(i, i + CHUNK);
-            const results = await Promise.all(batch.map(async (title) => {
-              try {
-                const vr = await fetchWithRetry(
-                  `${GATEWAY_URL}/spreadsheets/${sheet_id}/values/${title}`,
-                  { headers },
-                  4,
-                  deadline,
-                );
-                const vt = await vr.text();
-                if (!vr.ok) {
-                  console.warn(`tab "${title}" fetch failed [${vr.status}]: ${vt.slice(0, 200)}`);
-                  tabsSkipped.push({ title, reason: `fetch ${vr.status}` });
-                  return { title, rows: [] as any[][] };
-                }
-                const vj = JSON.parse(vt);
-                return { title, rows: (vj?.values || []) as any[][] };
-              } catch (err) {
-                // Never let a single tab fetch reject Promise.all — that
-                // surfaces as an UncaughtException and kills the worker,
-                // causing the next request to return BOOT_ERROR.
-                console.warn(`tab "${title}" fetch threw:`, err instanceof Error ? err.message : String(err));
-                tabsSkipped.push({ title, reason: 'fetch threw' });
-                return { title, rows: [] as any[][] };
-              }
-            }));
-            fetched.push(...results);
+            const url = new URL(`${GATEWAY_URL}/spreadsheets/${sheet_id}/values:batchGet`);
+            for (const title of batch) url.searchParams.append('ranges', `'${title.replace(/'/g, "''")}'`);
+            const response = await fetchWithRetry(url.toString(), { headers }, 4, deadline);
+            const text = await response.text();
+            if (!response.ok) throw new Error(`Sheet snapshot fetch failed [${response.status}]`);
+            const json = JSON.parse(text);
+            if (!Array.isArray(json.valueRanges) || json.valueRanges.length !== batch.length) {
+              throw new Error('Sheet snapshot incomplete: missing tab results');
+            }
+            for (let j = 0; j < batch.length; j++) fetched.push({ title: batch[j], rows: json.valueRanges[j].values || [] });
           }
 
           // Split: daily-metric parsing only consumes the non-disposition tabs.
@@ -801,9 +781,10 @@ Deno.serve(async (req) => {
       }
     }
 
-    const sheetTitle = baseParsed!.sheetTitle;
-    const layout = baseParsed!.layout;
-    let daily: DailyMetric[] = baseParsed!.daily.slice();
+    if (!baseParsed) throw new Error('Sheet snapshot unavailable');
+    const sheetTitle = baseParsed.sheetTitle;
+    const layout = baseParsed.layout;
+    let daily: DailyMetric[] = baseParsed.daily.slice();
     const partsByTab: { title: string; daily: DailyMetric[] }[] = (baseParsed as any).partsByTab || [];
 
     // Apply date-range filter
@@ -951,7 +932,8 @@ Deno.serve(async (req) => {
       aggregated,
       sheetTitle,
       layout,
-      fetchedAt: new Date().toISOString(),
+      fetchedAt: baseParsed.fetchedAt,
+      stale: Date.now() - Date.parse(baseParsed.fetchedAt) >= PARSED_TTL_MS,
       rowCount: daily.length,
       tabsScanned: (baseParsed as any).tabsScanned ?? [],
       tabsUsed: (baseParsed as any).tabsUsed ?? [],

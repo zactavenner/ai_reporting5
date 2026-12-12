@@ -1,5 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { supabase } from '@/integrations/supabase/client';
+import { groupPerformanceRows, performancePeriod } from '@/lib/performancePeriods';
 
 export type Granularity = 'daily' | 'weekly' | 'monthly';
 
@@ -54,8 +55,10 @@ export function useClientPerformance(
     queryFn: async (): Promise<PerformanceRow[]> => {
       if (!clientId) return [];
 
-      const view = VIEW_MAP[granularity];
-      const periodCol = PERIOD_COL[granularity];
+      // Clip the daily source first, then group; a January boundary week's
+      // Monday can be in the prior year and must not exclude January events.
+      const view = VIEW_MAP.daily;
+      const periodCol = PERIOD_COL.daily;
       const startDate = `${year}-01-01`;
       const endDate = `${year}-12-31`;
 
@@ -68,11 +71,10 @@ export function useClientPerformance(
         .order(periodCol, { ascending: true });
 
       if (error) {
-        console.error(`Failed to query ${view}:`, error);
-        return [];
+        throw error; // Failure is unavailable, never a fabricated zero series.
       }
 
-      return (data || []).map((row: any) => ({
+      return groupPerformanceRows((data || []).map((row: any) => ({
         client_id: row.client_id,
         client_name: row.client_name,
         period_start: row[periodCol],
@@ -96,7 +98,7 @@ export function useClientPerformance(
         show_pct: Number(row.show_pct) || 0,
         cpa: Number(row.cpa) || 0,
         cost_of_capital_pct: Number(row.cost_of_capital_pct) || 0,
-      }));
+      })), granularity);
     },
     enabled: !!clientId,
     staleTime: 5 * 60 * 1000, // 5 min cache
@@ -125,19 +127,23 @@ export function useReconciliationCheck(clientId: string | undefined, year: numbe
       const startDate = `${year}-01-01`;
       const endDate = `${year}-12-31`;
 
+      const firstMonday = performancePeriod(startDate, 'weekly');
+      const lastFringe = new Date(`${endDate}T00:00:00Z`);
+      lastFringe.setUTCDate(lastFringe.getUTCDate() + 6);
+      // Include boundary-week days, then subtract only the out-of-year fringe.
       // Fetch all three views in parallel
       const [dailyRes, weeklyRes, monthlyRes] = await Promise.all([
         supabase
           .from('v_client_performance_daily' as any)
-          .select('ad_spend, leads, calls, showed_calls, reconnect_calls, reconnect_showed, commitments, commitment_dollars, funded_count, funded_dollars')
+          .select('date_account_tz, ad_spend, leads, calls, showed_calls, reconnect_calls, reconnect_showed, commitments, commitment_dollars, funded_count, funded_dollars')
           .eq('client_id', clientId)
-          .gte('date_account_tz', startDate)
-          .lte('date_account_tz', endDate),
+          .gte('date_account_tz', firstMonday)
+          .lte('date_account_tz', lastFringe.toISOString().slice(0,10)),
         supabase
           .from('v_client_performance_weekly' as any)
           .select('ad_spend, leads, calls, showed_calls, reconnect_calls, reconnect_showed, commitments, commitment_dollars, funded_count, funded_dollars')
           .eq('client_id', clientId)
-          .gte('week_start', startDate)
+          .gte('week_start', firstMonday)
           .lte('week_start', endDate),
         supabase
           .from('v_client_performance_monthly' as any)
@@ -150,7 +156,11 @@ export function useReconciliationCheck(clientId: string | undefined, year: numbe
       const sumField = (rows: any[], field: string) =>
         (rows || []).reduce((s: number, r: any) => s + (Number(r[field]) || 0), 0);
 
-      const daily = dailyRes.data || [];
+      for (const response of [dailyRes, weeklyRes, monthlyRes]) if (response.error) throw response.error;
+      const allDaily = dailyRes.data || [];
+      const daily = allDaily.filter((r: any) => r.date_account_tz >= startDate && r.date_account_tz <= endDate);
+      const fringe = allDaily.filter((r: any) => (r.date_account_tz < startDate || r.date_account_tz > endDate)
+        && performancePeriod(r.date_account_tz, 'weekly') <= endDate);
       const weekly = weeklyRes.data || [];
       const monthly = monthlyRes.data || [];
 
@@ -171,7 +181,7 @@ export function useReconciliationCheck(clientId: string | undefined, year: numbe
 
       return METRICS.map(({ key, label }) => {
         const d = sumField(daily, key);
-        const w = sumField(weekly, key);
+        const w = sumField(weekly, key) - sumField(fringe, key);
         const m = sumField(monthly, key);
         return {
           metric: label,

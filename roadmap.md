@@ -1,3 +1,12 @@
+# Roadmap — All-active-client historical integrity (Dec 12)
+- [x] Audit live schema, source coverage, report readers, sync writers and scheduled reconciliation dynamically (21 active clients).
+- [x] Fix confirmed shared reporting defects and add regression tests (93 passing; deployed functions).
+- [x] Compare accessible sheets, including AMT; document every active client's status in docs/reporting-integrity-audit-2026-12-12.md.
+- [x] Apply the independently verified AMT September 21 calls-only repair with retained previous values; read back calls=4 and one audit.
+- [ ] Complete wider backfill: blocked by independent source/date disagreements, missing historical evidence and incomplete source coverage; no blind rebuild.
+- [ ] Verify signed-in and public reports end to end: blocked by dashboard/public-link access; no password guesses or access changes.
+- [ ] Verify live Meta/CRM historical completeness for every account: blocked by IWP invalidated login, InjuryPro permissions, JJ Dental CRM error and absent sources.
+
 # Roadmap — Sheet reporting accuracy (requested Dec 8)
 - [x] Make mapped client-sheet KPI tabs authoritative and sum same-day campaign rows.
 - [x] Verify AMT Ad Spend, Leads, Calls, Showed, Committed and Funded against its scorecard.

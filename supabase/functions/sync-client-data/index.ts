@@ -1,6 +1,7 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { legacyChain, resolveClientMetaToken } from '../_shared/metaSystemToken.ts';
 import { resolveShowed } from '../_shared/appointmentShowed.ts';
+import { completeMetaPages, materializeCanonicalCrm, reportDate, reportingMetaAccounts } from '../_shared/reportingIntegrity.ts';
 import { createClient } from "npm:@supabase/supabase-js@2";
 
 const corsHeaders = {
@@ -261,21 +262,21 @@ async function syncMetaAds(supabase: any, client: any): Promise<void> {
     `time_increment=1&` +
     `access_token=${t}`;
 
-  const response = await tk.fetch(insightsUrl);
-  
-  if (!response.ok) {
-    const errorData = await response.json();
-    throw new Error(errorData.error?.message || 'Meta API error');
-  }
-
-  const data = await response.json();
-  const insights: MetaInsight[] = data.data || [];
+  const initialUrl = new URL(insightsUrl(''));
+  initialUrl.searchParams.delete('access_token');
+  const insights: MetaInsight[] = await completeMetaPages(initialUrl, page => tk.fetch(token => {
+    const url = new URL(page); url.searchParams.set('access_token', token); return url.toString();
+  }), 'date_start');
+  const { data: roster, error: rosterError } = await supabase.from('client_ad_accounts')
+    .select('client_id,provider,provider_account_id,rollup_enabled,status').eq('client_id', client.id).eq('provider', 'meta');
+  if (rosterError) throw rosterError;
+  if (reportingMetaAccounts(client, roster || []).length !== 1) return; // Never write one account as the client's total.
 
   for (const day of insights) {
     // Note: Meta lead count is NOT used here anymore
     // GHL is the source of truth for leads; Meta only provides ad metrics
     
-    await supabase
+    const { error: writeError } = await supabase
       .from('daily_metrics')
       .upsert({
         client_id: client.id,
@@ -289,6 +290,7 @@ async function syncMetaAds(supabase: any, client: any): Promise<void> {
         onConflict: 'client_id,date',
         ignoreDuplicates: false,
       });
+    if (writeError) throw writeError;
   }
 }
 
@@ -550,111 +552,9 @@ async function syncGHLData(supabase: any, client: any): Promise<{ leads: number;
 }
 
 async function updateDailyMetricsFromGHL(supabase: any, clientId: string): Promise<void> {
-  const today = new Date().toISOString().split('T')[0];
-  const todayStart = `${today}T00:00:00.000Z`;
-  const todayEnd = `${today}T23:59:59.999Z`;
-  
-  // Count leads created today (using is_spam for filtering)
-  const { count: leadsCount } = await supabase
-    .from('leads')
-    .select('*', { count: 'exact', head: true })
-    .eq('client_id', clientId)
-    .eq('is_spam', false)
-    .gte('created_at', todayStart)
-    .lte('created_at', todayEnd);
-  
-  // Also count leads where is_spam is null (treat as valid)
-  const { count: nullSpamCount } = await supabase
-    .from('leads')
-    .select('*', { count: 'exact', head: true })
-    .eq('client_id', clientId)
-    .is('is_spam', null)
-    .gte('created_at', todayStart)
-    .lte('created_at', todayEnd);
-  
-  const totalValidLeads = (leadsCount || 0) + (nullSpamCount || 0);
-
-  const { count: spamCount } = await supabase
-    .from('leads')
-    .select('*', { count: 'exact', head: true })
-    .eq('client_id', clientId)
-    .eq('is_spam', true)
-    .gte('created_at', todayStart)
-    .lte('created_at', todayEnd);
-
-  // Use booked_at for calls (when appointment was created in GHL)
-  const { count: callsCount } = await supabase
-    .from('calls')
-    .select('*', { count: 'exact', head: true })
-    .eq('client_id', clientId)
-    .neq('is_reconnect', true)
-    .gte('booked_at', todayStart)
-    .lte('booked_at', todayEnd);
-
-  // Use scheduled_at for showed calls (the actual appointment date when they showed up)
-  const { count: showedCount } = await supabase
-    .from('calls')
-    .select('*', { count: 'exact', head: true })
-    .eq('client_id', clientId)
-    .eq('showed', true)
-    .neq('is_reconnect', true)
-    .gte('scheduled_at', todayStart)
-    .lte('scheduled_at', todayEnd);
-  
-  // Count reconnect calls by booked_at
-  const { count: reconnectCount } = await supabase
-    .from('calls')
-    .select('*', { count: 'exact', head: true })
-    .eq('client_id', clientId)
-    .eq('is_reconnect', true)
-    .gte('booked_at', todayStart)
-    .lte('booked_at', todayEnd);
-  
-  // Count reconnect showed by scheduled_at (actual appointment date)
-  const { count: reconnectShowedCount } = await supabase
-    .from('calls')
-    .select('*', { count: 'exact', head: true })
-    .eq('client_id', clientId)
-    .eq('is_reconnect', true)
-    .eq('showed', true)
-    .gte('scheduled_at', todayStart)
-    .lte('scheduled_at', todayEnd);
-
-  // Use funded_at for funded investors (when they reached funded stage)
-  const { data: fundedData } = await supabase
-    .from('funded_investors')
-    .select('funded_amount, commitment_amount')
-    .eq('client_id', clientId)
-    .gte('funded_at', todayStart)
-    .lte('funded_at', todayEnd);
-
-  const fundedCount = fundedData?.length || 0;
-  const fundedDollars = fundedData?.reduce((sum: number, f: any) => {
-    const amount = (f.funded_amount && f.funded_amount > 0) ? f.funded_amount : (f.commitment_amount || 0);
-    return sum + amount;
-  }, 0) || 0;
-  const commitmentDollars = fundedData?.reduce((sum: number, f: any) => sum + (f.commitment_amount || 0), 0) || 0;
-  const commitmentCount = fundedData?.filter((f: any) => f.commitment_amount && f.commitment_amount > 0).length || 0;
-
-  await supabase
-    .from('daily_metrics')
-    .upsert({
-      client_id: clientId,
-      date: today,
-      leads: totalValidLeads,
-      spam_leads: spamCount || 0,
-      calls: callsCount || 0,
-      showed_calls: showedCount || 0,
-      reconnect_calls: reconnectCount || 0,
-      reconnect_showed: reconnectShowedCount || 0,
-      funded_investors: fundedCount,
-      funded_dollars: fundedDollars,
-      commitments: commitmentCount,
-      commitment_dollars: commitmentDollars,
-    }, {
-      onConflict: 'client_id,date',
-      ignoreDuplicates: false,
-    });
+  const today = reportDate(new Date());
+  const result = await materializeCanonicalCrm(supabase, clientId, today, today);
+  if (result.errors.length) throw new Error(result.errors.join('; '));
 }
 
 async function checkAlerts(supabase: any, client: any): Promise<void> {

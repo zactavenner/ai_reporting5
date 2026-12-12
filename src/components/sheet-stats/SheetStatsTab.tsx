@@ -42,7 +42,8 @@ import {
 } from 'recharts';
 import { useClientSettings } from '@/hooks/useClientSettings';
 import { useSheetMetrics } from '@/hooks/useSheetMetrics';
-import { useMetaDailySummary, type MetaDailySummary } from '@/hooks/useMetaAds';
+import { pickSpendSheetId } from '../../../supabase/functions/_shared/spendSheetTarget';
+import { reportDate } from '../../../supabase/functions/_shared/reportingIntegrity';
 import { TabBreakdownDrilldown } from './TabBreakdownDrilldown';
 import { useQuery } from '@tanstack/react-query';
 import { supabase } from '@/integrations/supabase/client';
@@ -111,8 +112,8 @@ function parseSheetUrl(url?: string | null): { sheet_id: string; gid?: string } 
 
 type Preset = 'y' | '3d' | '7d' | '30d' | '90d' | 'tm' | 'lm' | 'ty' | 'launch' | 'custom';
 
-function presetRange(p: Preset, launchDate?: Date): { from: Date; to: Date } {
-  const today = new Date();
+function presetRange(p: Preset, launchDate?: Date, timezone = 'America/Los_Angeles'): { from: Date; to: Date } {
+  const today = parseISO(reportDate(new Date(), timezone));
   // Ad spend and sheet data only finalize once per day, so every rolling range
   // ends at yesterday (never includes today's partial data).
   const yesterday = subDays(today, 1);
@@ -154,57 +155,6 @@ function fmtPct(n: number, digits = 1) {
 function pctDelta(curr: number, prev: number): number | null {
   if (!prev) return null;
   return ((curr - prev) / Math.abs(prev)) * 100;
-}
-
-function mergeSheetWithMeta(sheetAgg: any, meta?: MetaDailySummary | null) {
-  const hasMeta = !!meta?.hasData;
-  if (!sheetAgg && !hasMeta) return null;
-  const base = sheetAgg ?? {
-    totalAdSpend: 0,
-    totalLeads: 0,
-    spamLeads: 0,
-    totalCalls: 0,
-    showedCalls: 0,
-    reconnectCalls: 0,
-    reconnectShowed: 0,
-    totalCommitments: 0,
-    commitmentDollars: 0,
-    fundedInvestors: 0,
-    fundedDollars: 0,
-    ctr: 0,
-    avgTimeToFund: 0,
-    avgCallsToFund: 0,
-    pipelineValue: 0,
-  };
-  const totalAdSpend = hasMeta ? Number(meta?.spend || 0) : Number(base.totalAdSpend || 0);
-  const totalLeads = hasMeta ? Number(meta?.leads || 0) : Number(base.totalLeads || 0);
-  const totalCalls = Number(base.totalCalls || 0);
-  const showedCalls = Number(base.showedCalls || 0);
-  const totalCommitments = Number(base.totalCommitments || 0);
-  const fundedInvestors = Number(base.fundedInvestors || 0);
-  const fundedDollars = Number(base.fundedDollars || 0);
-  const reconnectCalls = Number(base.reconnectCalls || 0);
-  const reconnectShowed = Number(base.reconnectShowed || 0);
-
-  return {
-    ...base,
-    totalAdSpend,
-    totalLeads,
-    ctr: hasMeta ? Number(meta?.ctr || 0) : Number(base.ctr || 0),
-    costPerLead: totalLeads > 0 ? totalAdSpend / totalLeads : 0,
-    costPerCall: totalCalls > 0 ? totalAdSpend / totalCalls : 0,
-    showedPercent: totalCalls > 0 ? (showedCalls / totalCalls) * 100 : 0,
-    costPerShow: showedCalls > 0 ? totalAdSpend / showedCalls : 0,
-    costPerInvestor: fundedInvestors > 0 ? totalAdSpend / fundedInvestors : 0,
-    costOfCapital: fundedDollars > 0 ? (totalAdSpend / fundedDollars) * 100 : 0,
-    leadToBookedPercent: totalLeads > 0 ? (totalCalls / totalLeads) * 100 : 0,
-    closeRate: showedCalls > 0 ? (fundedInvestors / showedCalls) * 100 : 0,
-    costPerReconnectCall: reconnectCalls > 0 ? totalAdSpend / reconnectCalls : 0,
-    costPerReconnectShowed: reconnectShowed > 0 ? totalAdSpend / reconnectShowed : 0,
-    totalCommitments,
-    fundedInvestors,
-    fundedDollars,
-  };
 }
 
 /** Parse the lowest dollar amount mentioned in a string like "$50k-$100k" or "$1M+". */
@@ -430,7 +380,8 @@ interface Props {
 export function SheetStatsTab({ clientId, isPublicView }: Props) {
   const { data: settings } = useClientSettings(clientId);
   const sheetUrl = (settings as any)?.kpi_google_sheet_url as string | undefined;
-  const parsed = parseSheetUrl(sheetUrl);
+  const preferredSheetId = pickSpendSheetId((settings as any)?.metrics_sheet_id, sheetUrl);
+  const parsed = preferredSheetId ? { sheet_id: preferredSheetId, gid: (settings as any)?.metrics_sheet_id ? (settings as any)?.metrics_sheet_gid : parseSheetUrl(sheetUrl)?.gid } : null;
 
   const [preset, setPreset] = useState<Preset>('7d');
   const [customRange, setCustomRange] = useState<{ from?: Date; to?: Date }>({});
@@ -616,7 +567,7 @@ export function SheetStatsTab({ clientId, isPublicView }: Props) {
 
   const range = preset === 'custom'
     ? { from: customRange.from ?? subDays(new Date(), 30), to: customRange.to ?? subDays(new Date(), 1) }
-    : presetRange(preset, launchDate);
+    : presetRange(preset, launchDate, (settings as any)?.stats_report_timezone || 'America/Los_Angeles');
 
   const from = format(range.from, 'yyyy-MM-dd');
   const to = format(range.to, 'yyyy-MM-dd');
@@ -626,59 +577,15 @@ export function SheetStatsTab({ clientId, isPublicView }: Props) {
   const priorTo = format(subDays(range.from, 1), 'yyyy-MM-dd');
   const priorFrom = format(subDays(range.from, days), 'yyyy-MM-dd');
 
-  const current = useSheetMetrics(clientId, parsed?.sheet_id, parsed?.gid, from, to);
-  const prior = useSheetMetrics(clientId, parsed?.sheet_id, parsed?.gid, priorFrom, priorTo);
-  const metaCurrent = useMetaDailySummary(clientId, from, to);
-  const metaPrior = useMetaDailySummary(clientId, priorFrom, priorTo);
-
-  const agg = useMemo(
-    () => mergeSheetWithMeta(current.data?.aggregated, metaCurrent.data),
-    [current.data?.aggregated, metaCurrent.data],
-  );
-  const aggPrior = useMemo(
-    () => mergeSheetWithMeta(prior.data?.aggregated, metaPrior.data),
-    [prior.data?.aggregated, metaPrior.data],
-  );
+  const current = useSheetMetrics(clientId, parsed?.sheet_id, parsed?.gid, from, to, (settings as any)?.metrics_sheet_mapping);
+  const prior = useSheetMetrics(clientId, parsed?.sheet_id, parsed?.gid, priorFrom, priorTo, (settings as any)?.metrics_sheet_mapping);
+  // Mapped sheet figures are authoritative for both totals and the plotted series.
+  const agg = current.data?.aggregated ?? null;
+  const aggPrior = prior.data?.aggregated ?? null;
   const daily = current.data?.daily ?? [];
 
   const chartData = useMemo(() => {
-    const metaByDate = new Map((metaCurrent.data?.daily || []).map((d) => [d.date, d]));
-    const sheetDates = new Set(daily.map((d) => d.date));
-    const mergedDaily = [
-      ...daily.map((d) => {
-        const metaDay = metaByDate.get(d.date);
-        return metaDay
-          ? {
-              ...d,
-              ad_spend: metaDay.spend,
-              impressions: metaDay.impressions,
-              clicks: metaDay.clicks,
-              leads: metaDay.leads,
-              ctr: metaDay.impressions > 0 ? (metaDay.clicks / metaDay.impressions) * 100 : 0,
-            }
-          : d;
-      }),
-      ...(metaCurrent.data?.daily || [])
-        .filter((d) => !sheetDates.has(d.date))
-        .map((d) => ({
-          date: d.date,
-          ad_spend: d.spend,
-          impressions: d.impressions,
-          clicks: d.clicks,
-          ctr: d.impressions > 0 ? (d.clicks / d.impressions) * 100 : 0,
-          leads: d.leads,
-          spam_leads: 0,
-          calls: 0,
-          showed_calls: 0,
-          commitments: 0,
-          commitment_dollars: 0,
-          funded_investors: 0,
-          funded_dollars: 0,
-          reconnect_calls: 0,
-          reconnect_showed: 0,
-        })),
-    ];
-    return [...mergedDaily]
+    return [...daily]
       .sort((a, b) => a.date.localeCompare(b.date))
       .map((d) => {
         const leads = d.leads || 0;
@@ -698,7 +605,7 @@ export function SheetStatsTab({ clientId, isPublicView }: Props) {
           cpFunded: funded > 0 ? spend / funded : 0,
         };
       });
-  }, [daily, metaCurrent.data]);
+  }, [daily]);
 
   // Velocity: funded $ WoW and MoM deltas
   const velocity = useMemo(() => {

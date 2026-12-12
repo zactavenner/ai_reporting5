@@ -1,3 +1,4 @@
+import { completeMetaPages, metaLeadCount, reportingMetaAccounts } from '../_shared/reportingIntegrity.ts';
 // Daily Meta ad-spend sync. Writes to public.ad_spend_daily (source of truth)
 // and mirrors the same rows into each client's own KPI Google Sheet on a
 // tab called "FB Spend" (via the google_sheets connector gateway). Each
@@ -66,24 +67,10 @@ async function loadAccounts(sb: any, clientId?: string): Promise<AccountRow[]> {
   // Canonical multi-account roster (Client Connections). Any rollup-enabled,
   // non-archived account here is synced in addition to the legacy columns so
   // clients with several ad accounts report the full spend.
-  const rosterByClient = new Map<string, string[]>();
-  {
-    const rq = sb.from('client_ad_accounts')
-      .select('client_id, provider, provider_account_id, rollup_enabled, status')
-      .eq('provider', 'meta');
-    if (clientId) rq.eq('client_id', clientId);
-    const { data: roster, error: rErr } = await rq;
-    if (rErr) console.warn(`client_ad_accounts read failed: ${rErr.message}`);
-    for (const r of roster ?? []) {
-      const row = r as any;
-      if (row.rollup_enabled === false) continue;
-      if (String(row.status ?? '') === 'archived') continue;
-      if (!row.provider_account_id) continue;
-      const list = rosterByClient.get(row.client_id) ?? [];
-      list.push(String(row.provider_account_id));
-      rosterByClient.set(row.client_id, list);
-    }
-  }
+  const rq = sb.from('client_ad_accounts').select('client_id,provider,provider_account_id,rollup_enabled,status').eq('provider', 'meta');
+  if (clientId) rq.eq('client_id', clientId);
+  const { data: roster, error: rosterError } = await rq;
+  if (rosterError) throw rosterError; // Unknown roster must not silently include excluded accounts.
 
   const shared = Deno.env.get('META_SHARED_ACCESS_TOKEN') ?? '';
   const out: AccountRow[] = [];
@@ -105,9 +92,7 @@ async function loadAccounts(sb: any, clientId?: string): Promise<AccountRow[]> {
       seen.add(norm);
       out.push({ client_id: c.id, client_name: c.name, ad_account_id: norm, token, handle });
     };
-    push(c.meta_ad_account_id);
-    for (const a of c.meta_ad_account_ids ?? []) push(a);
-    for (const a of rosterByClient.get(c.id) ?? []) push(a);
+    for (const id of reportingMetaAccounts(c, roster || [])) push(id);
   }
   return out;
 }
@@ -135,18 +120,10 @@ async function fetchMetaInsights(acct: AccountRow, date: string): Promise<Campai
   url.searchParams.set('time_range', JSON.stringify({ since: date, until: date }));
   url.searchParams.set('fields', 'campaign_id,campaign_name,spend,impressions,clicks,reach,frequency,ctr,cpm,cpc,actions');
   url.searchParams.set('limit', '500');
-  const res = await metaAcctFetch(acct, url);
-  const text = await res.text();
-  if (!res.ok) throw new Error(`meta ${res.status}: ${text.slice(0, 400)}`);
-  const body = JSON.parse(text);
+  const data = await completeMetaPages(url, (page) => metaAcctFetch(acct, page));
   const rows: CampaignRow[] = [];
-  for (const r of body.data ?? []) {
-    let leads = 0;
-    for (const a of r.actions ?? []) {
-      if (a.action_type === 'lead' || a.action_type === 'onsite_conversion.lead_grouped' || a.action_type === 'leadgen.other') {
-        leads += Number(a.value ?? 0);
-      }
-    }
+  for (const r of data) {
+    const leads = metaLeadCount(r.actions);
     rows.push({
       campaign_id: String(r.campaign_id),
       campaign_name: r.campaign_name ?? '',

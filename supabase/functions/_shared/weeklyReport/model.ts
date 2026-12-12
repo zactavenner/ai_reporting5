@@ -1,3 +1,4 @@
+import { completeReportRows } from '../reportingIntegrity.ts';
 /**
  * Weekly Client Report — data loader + report model, shared by the browser
  * screen and the server renderer/dispatcher so both use identical rules.
@@ -257,20 +258,24 @@ async function loadRowsBetween(sb: any, entry: RosterEntry, from: string, to: st
   const fromTs = new Date(Date.parse(from) - 2 * 86400000).toISOString();
   const toTs = new Date(Date.parse(to) + 2 * 86400000).toISOString();
   const [leads, calls, spend, form, funded, ads] = await Promise.all([
-    sb.from('leads').select('id,client_id,name,created_at,email,phone,is_spam,status,current_disposition,opportunity_value,pipeline_value').eq('client_id', id).gte('created_at', fromTs).lte('created_at', toTs).limit(5000),
-    sb.from('calls').select('id,client_id,lead_id,scheduled_at,booked_at,showed,appointment_status,ghl_appointment_id,ghl_calendar_id,is_reconnect').eq('client_id', id).or(`booked_at.gte.${fromTs},scheduled_at.gte.${fromTs}`).limit(5000),
-    sb.from('daily_metrics').select('client_id,date,ad_spend').eq('client_id', id).gte('date', from).lte('date', to),
-    sb.from('ad_spend_daily').select('client_id,date,leads').eq('client_id', id).gte('date', from).lte('date', to),
-    sb.from('funded_investors').select('client_id,name,commitment_amount,committed_at,funded_amount,funded_at,is_verified_funded').eq('client_id', id).limit(5000),
-    sb.from('meta_ad_daily_insights').select('client_id,date,meta_ad_id,spend,leads').eq('client_id', id).gte('date', weeks[0].from).lte('date', weeks[0].to).limit(10000),
+    completeReportRows(() => sb.from('leads').select('id,client_id,name,created_at,email,phone,is_spam,status,current_disposition,opportunity_value,pipeline_value').eq('client_id', id).gte('created_at', fromTs).lte('created_at', toTs).order('id')).then(data => ({ data, error: null })),
+    completeReportRows(() => sb.from('calls').select('id,client_id,lead_id,scheduled_at,booked_at,showed,appointment_status,ghl_appointment_id,ghl_calendar_id,is_reconnect').eq('client_id', id).or(`and(booked_at.gte.${fromTs},booked_at.lt.${toTs}),and(scheduled_at.gte.${fromTs},scheduled_at.lt.${toTs})`).order('id')).then(data => ({ data, error: null })),
+    completeReportRows(() => sb.from('daily_metrics').select('client_id,date,ad_spend').eq('client_id', id).gte('date', from).lte('date', to).order('date')).then(data => ({ data, error: null })),
+    completeReportRows(() => sb.from('ad_spend_daily').select('client_id,date,leads').eq('client_id', id).gte('date', from).lte('date', to).order('id')).then(data => ({ data, error: null })),
+    completeReportRows(() => sb.from('funded_investors').select('id,client_id,name,commitment_amount,committed_at,funded_amount,funded_at,is_verified_funded').eq('client_id', id).order('id')).then(data => ({ data, error: null })),
+    completeReportRows(() => sb.from('meta_ad_daily_insights').select('client_id,date,meta_ad_id,spend,leads').eq('client_id', id).gte('date', weeks[0].from).lte('date', weeks[0].to).order('id')).then(data => ({ data, error: null })),
   ]);
   for (const r of [leads, calls, spend, form, funded, ads]) if (r.error) throw r.error;
-  const adIds = [...new Set((ads.data || []).map((a: any) => a.meta_ad_id))].slice(0, 500);
+  // Preserve the existing reporting holds without exposing raw held funding.
+  const reportingFunded = await completeReportRows(() => sb.from('v_funded_investors_reporting')
+    .select('*').eq('client_id', id).order('id'));
+  const names = new Map((funded.data || []).map((f: any) => [f.id, f.name]));
+  funded.data = reportingFunded.map((f: any) => ({ ...f, name: names.get(f.id) || null }));
+  const adIds = [...new Set((ads.data || []).map((a: any) => a.meta_ad_id))];
   let adMeta: any[] = [];
-  if (adIds.length) {
-    const m = await sb.from('meta_ads').select('client_id,meta_ad_id,name,thumbnail_url,image_url').eq('client_id', id).in('meta_ad_id', adIds);
-    if (m.error) throw m.error;
-    adMeta = m.data || [];
+  for (let i = 0; i < adIds.length; i += 200) {
+    const m = await completeReportRows(() => sb.from('meta_ads').select('client_id,meta_ad_id,name,thumbnail_url,image_url').eq('client_id', id).in('meta_ad_id', adIds.slice(i, i + 200)).order('id'));
+    adMeta.push(...m);
   }
   return { leads: leads.data || [], calls: calls.data || [], spend: spend.data || [], formLeads: form.data || [], funded: funded.data || [], adDaily: ads.data || [], adMeta };
 }

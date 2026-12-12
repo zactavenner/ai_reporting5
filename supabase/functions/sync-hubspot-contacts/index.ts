@@ -1,5 +1,6 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { resolveShowed } from '../_shared/appointmentShowed.ts';
+import { materializeCanonicalCrm, preserveCapitalHistory, reportDate, shiftReportDate } from '../_shared/reportingIntegrity.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -200,6 +201,7 @@ async function handleFullSync(
     // 4. Recalculate daily_metrics to ensure KPIs are accurate
     console.log('[HubSpot Sync] Recalculating daily metrics...');
     const metricsResult = await recalculateRecentMetrics(supabase, client.id, 7);
+    if (metricsResult.errors.length) throw new Error(metricsResult.errors.join("; "));
     console.log(`[HubSpot Sync] Metrics updated: ${metricsResult.daysUpdated} days`);
 
     // Update sync status and timestamps
@@ -280,9 +282,10 @@ async function syncContacts(supabase: any, clientId: string, accessToken: string
         created_at: props.createdate || contact.createdAt,
       };
 
-      await supabase
+      const { error: writeError } = await supabase
         .from('leads')
         .upsert(lead, { onConflict: 'client_id,external_id' });
+      if (writeError) throw writeError;
       
       totalSynced++;
     }
@@ -366,20 +369,24 @@ async function syncDeals(
 
       const amount = parseFloat(props.amount || '0');
 
+      const { data: existing, error: existingError } = await supabase.from('funded_investors')
+        .select('funded_amount,commitment_amount,funded_at,committed_at')
+        .eq('client_id', clientId).eq('external_id', `hubspot_deal_${deal.id}`).maybeSingle();
+      if (existingError) throw existingError;
+
       const investor = {
         client_id: clientId,
         external_id: `hubspot_deal_${deal.id}`,
         name: props.dealname || null,
         lead_id: leadId,
-        funded_amount: isFunded ? amount : 0,
-        commitment_amount: isCommitted ? amount : 0,
-        funded_at: props.closedate || deal.createdAt,
+        ...preserveCapitalHistory(existing, { isFunded, isCommitted, amount, closeDate: props.closedate }),
         source: 'hubspot',
       };
 
-      await supabase
+      const { error: writeError } = await supabase
         .from('funded_investors')
         .upsert(investor, { onConflict: 'client_id,external_id' });
+      if (writeError) throw writeError;
 
       if (isFunded) funded++;
       if (isCommitted) committed++;
@@ -486,9 +493,10 @@ async function syncMeetings(
         call_duration_seconds: durationSeconds,
       };
 
-      await supabase
+      const { error: writeError } = await supabase
         .from('calls')
         .upsert(call, { onConflict: 'client_id,external_id' });
+      if (writeError) throw writeError;
 
       totalSynced++;
 
@@ -536,147 +544,7 @@ function normalizeSource(source: string | null): string {
 // =======================================
 // Updates daily_metrics for the last N days to keep KPIs current
 // =======================================
-async function recalculateRecentMetrics(
-  supabase: any,
-  clientId: string,
-  daysBack: number = 7
-): Promise<{ daysUpdated: number; errors: string[] }> {
-  const result = { daysUpdated: 0, errors: [] as string[] };
-  
-  console.log(`[HubSpot] Starting recent metrics recalculation for client ${clientId}, last ${daysBack} days`);
-  
-  try {
-    const today = new Date();
-    const startDate = new Date(today);
-    startDate.setUTCDate(startDate.getUTCDate() - daysBack);
-    startDate.setUTCHours(0, 0, 0, 0);
-    
-    // Iterate through each day
-    const currentDate = new Date(startDate);
-    
-    while (currentDate <= today) {
-      const dateStr = currentDate.toISOString().split('T')[0];
-      const dayStart = `${dateStr}T00:00:00.000Z`;
-      const dayEnd = `${dateStr}T23:59:59.999Z`;
-      
-      try {
-        // Count leads
-        const { count: leadsCount } = await supabase
-          .from('leads')
-          .select('*', { count: 'exact', head: true })
-          .eq('client_id', clientId)
-          .eq('is_spam', false)
-          .gte('created_at', dayStart)
-          .lte('created_at', dayEnd);
-        
-        const { count: nullSpamCount } = await supabase
-          .from('leads')
-          .select('*', { count: 'exact', head: true })
-          .eq('client_id', clientId)
-          .is('is_spam', null)
-          .gte('created_at', dayStart)
-          .lte('created_at', dayEnd);
-        
-        const { count: spamCount } = await supabase
-          .from('leads')
-          .select('*', { count: 'exact', head: true })
-          .eq('client_id', clientId)
-          .eq('is_spam', true)
-          .gte('created_at', dayStart)
-          .lte('created_at', dayEnd);
-        
-        const totalValidLeads = (leadsCount || 0) + (nullSpamCount || 0);
-        
-        // Count calls
-        const { count: callsCount } = await supabase
-          .from('calls')
-          .select('*', { count: 'exact', head: true })
-          .eq('client_id', clientId)
-          .neq('is_reconnect', true)
-          .gte('booked_at', dayStart)
-          .lte('booked_at', dayEnd);
-        
-        const { count: showedCount } = await supabase
-          .from('calls')
-          .select('*', { count: 'exact', head: true })
-          .eq('client_id', clientId)
-          .eq('showed', true)
-          .neq('is_reconnect', true)
-          .gte('booked_at', dayStart)
-          .lte('booked_at', dayEnd);
-        
-        const { count: reconnectCount } = await supabase
-          .from('calls')
-          .select('*', { count: 'exact', head: true })
-          .eq('client_id', clientId)
-          .eq('is_reconnect', true)
-          .gte('booked_at', dayStart)
-          .lte('booked_at', dayEnd);
-        
-        const { count: reconnectShowedCount } = await supabase
-          .from('calls')
-          .select('*', { count: 'exact', head: true })
-          .eq('client_id', clientId)
-          .eq('is_reconnect', true)
-          .eq('showed', true)
-          .gte('booked_at', dayStart)
-          .lte('booked_at', dayEnd);
-        
-        // Get funded investors
-        const { data: fundedData, count: fundedCount } = await supabase
-          .from('funded_investors')
-          .select('funded_amount, commitment_amount', { count: 'exact' })
-          .eq('client_id', clientId)
-          .gte('funded_at', dayStart)
-          .lte('funded_at', dayEnd);
-        
-        const fundedDollars = (fundedData || []).reduce((sum: number, f: any) => {
-          const amount = (f.funded_amount && f.funded_amount > 0) ? f.funded_amount : (f.commitment_amount || 0);
-          return sum + amount;
-        }, 0);
-        const commitmentDollars = (fundedData || []).reduce((sum: number, f: any) => sum + (f.commitment_amount || 0), 0);
-        const commitmentCount = (fundedData || []).filter((f: any) => f.commitment_amount && f.commitment_amount > 0).length;
-        
-        if (totalValidLeads > 0 || (spamCount || 0) > 0 || (callsCount || 0) > 0 || (reconnectCount || 0) > 0 || (fundedCount || 0) > 0) {
-          // Use upsert to preserve ad_spend, impressions, clicks, ctr from Meta sync
-          const { error: upsertError } = await supabase
-            .from('daily_metrics')
-            .upsert({
-              client_id: clientId,
-              date: dateStr,
-              leads: totalValidLeads,
-              spam_leads: spamCount || 0,
-              calls: callsCount || 0,
-              showed_calls: showedCount || 0,
-              reconnect_calls: reconnectCount || 0,
-              reconnect_showed: reconnectShowedCount || 0,
-              funded_investors: fundedCount || 0,
-              funded_dollars: fundedDollars,
-              commitments: commitmentCount,
-              commitment_dollars: commitmentDollars,
-              updated_at: new Date().toISOString(),
-            }, {
-              onConflict: 'client_id,date',
-              ignoreDuplicates: false,
-            });
-          
-          if (upsertError) {
-            result.errors.push(`Upsert error for ${dateStr}: ${upsertError.message}`);
-          } else {
-            result.daysUpdated++;
-          }
-        }
-      } catch (err) {
-        result.errors.push(`Date ${dateStr}: ${err instanceof Error ? err.message : 'Unknown error'}`);
-      }
-      
-      currentDate.setUTCDate(currentDate.getUTCDate() + 1);
-    }
-    
-    console.log(`[HubSpot] Recent metrics recalculation complete: ${result.daysUpdated} days updated`);
-  } catch (err) {
-    result.errors.push(`Metrics recalculation failed: ${err instanceof Error ? err.message : 'Unknown error'}`);
-  }
-  
-  return result;
+async function recalculateRecentMetrics(supabase: any, clientId: string, daysBack = 7) {
+  const today = reportDate(new Date());
+  return materializeCanonicalCrm(supabase, clientId, shiftReportDate(today, -daysBack), today);
 }

@@ -1,3 +1,4 @@
+import { reportingMetaAccounts, completeReportRows } from '../_shared/reportingIntegrity.ts';
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { legacyChain, resolveClientMetaToken } from "../_shared/metaSystemToken.ts";
 
@@ -101,10 +102,8 @@ async function fetchAllPages(url: string, accessToken: string, limit = 100, labe
     if (res.error) throw new Error(res.error.message);
     if (res.data) all.push(...res.data);
     nextUrl = res.paging?.next;
-    if (all.length > 1000) break;
-    if (metaApiCallCount >= META_API_CALL_LIMIT - 5) {
-      console.warn(`Stopping pagination for ${label} - nearing API budget`);
-      break;
+    if (nextUrl && metaApiCallCount >= META_API_CALL_LIMIT - 5) {
+      throw new Error(`Incomplete ${label} pagination: Meta API budget reached`);
     }
   }
   return all;
@@ -261,7 +260,7 @@ async function fetchAllRowsPaginated(supabase: any, table: string, select: strin
   let from = 0;
   let hasMore = true;
   while (hasMore) {
-    let query = supabase.from(table).select(select).range(from, from + PAGE_SIZE - 1);
+    let query = supabase.from(table).select(select).order("id").range(from, from + PAGE_SIZE - 1);
     for (const f of filters) {
       if (f.op === 'eq') query = query.eq(f.column, f.value);
       else if (f.op === 'gte') query = query.gte(f.column, f.value);
@@ -269,7 +268,7 @@ async function fetchAllRowsPaginated(supabase: any, table: string, select: strin
       else if (f.op === 'not.is') query = query.not(f.column, 'is', f.value);
     }
     const { data, error } = await query;
-    if (error) { console.error(`Pagination error on ${table}:`, error); break; }
+    if (error) throw error;
     if (!data || data.length === 0) break;
     all.push(...data);
     hasMore = data.length === PAGE_SIZE;
@@ -689,38 +688,22 @@ Deno.serve(async (req) => {
     _supabaseForLogging = supabase;
     _clientIdForLogging = clientId;
 
-    // ── Multi-account fan-out ──
-    // If the client has additional Meta ad accounts (meta_ad_account_ids), sync each
-    // extra account by recursively invoking this function with adAccountOverride.
-    // The current invocation continues with the primary meta_ad_account_id.
+    const { data: reportingClient, error: reportingClientError } = await supabase.from('clients')
+      .select('id,meta_ad_account_id,meta_ad_account_ids').eq('id', clientId).single();
+    if (reportingClientError) throw reportingClientError;
+    const roster = await completeReportRows(() => supabase.from('client_ad_accounts')
+      .select('client_id,provider,provider_account_id,rollup_enabled,status').eq('client_id', clientId).eq('provider', 'meta').order('id'));
+    const reportingAccounts = reportingMetaAccounts(reportingClient, roster);
+    if (adAccountOverride && !reportingAccounts.includes(String(adAccountOverride).replace(/^act_/, ''))) {
+      throw new Error('Ad account is not enabled for this client reporting roster');
+    }
     if (!adAccountOverride) {
-      const { data: clientForFanout } = await supabase
-        .from("clients")
-        .select("meta_ad_account_id, meta_ad_account_ids")
-        .eq("id", clientId)
-        .maybeSingle();
-      const extras: string[] = Array.isArray((clientForFanout as any)?.meta_ad_account_ids)
-        ? ((clientForFanout as any).meta_ad_account_ids as string[]).filter(
-            (a) => a && a !== clientForFanout?.meta_ad_account_id,
-          )
-        : [];
-      // Cap to 2 extras (3 accounts total including the primary)
-      const fanoutTargets = extras.slice(0, 2);
-      for (const acct of fanoutTargets) {
-        // Fire-and-forget: awaiting the full extra-account sync blocked the
-        // primary account from ever syncing before the function timed out.
+      for (const acct of reportingAccounts.filter(id => id !== String(reportingClient.meta_ad_account_id || '').replace(/^act_/, ''))) {
         const p = fetch(`${supabaseUrl}/functions/v1/sync-meta-ads`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${supabaseKey}`,
-          },
+          method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${supabaseKey}` },
           body: JSON.stringify({ clientId, startDate, endDate, adAccountOverride: acct }),
-        })
-          .then((r) => r.body?.cancel())
-          .catch((e) => console.warn(`[fanout] Failed to trigger sync for ${acct}:`, e));
+        }).then(r => r.body?.cancel()).catch(() => console.warn('Extra-account sync trigger failed'));
         try { (globalThis as any).EdgeRuntime?.waitUntil?.(p); } catch { /* noop */ }
-        console.log(`[fanout] Triggered sync for extra Meta account ${acct}`);
       }
     }
 
@@ -748,7 +731,7 @@ Deno.serve(async (req) => {
         throw new Error("Client not found");
       }
 
-      const effectiveAccountId = adAccountOverride || client.meta_ad_account_id;
+      const effectiveAccountId = adAccountOverride || reportingAccounts.find(id => id === String(client.meta_ad_account_id || "").replace(/^act_/, "")) || reportingAccounts[0];
       if (!effectiveAccountId) {
         return new Response(
           JSON.stringify({
@@ -822,6 +805,7 @@ Deno.serve(async (req) => {
 
       // ── 2. Fetch Daily Breakdown with proper attribution windows ──
       let dailyRows = 0;
+      const partialErrors: string[] = [];
       try {
         const dailyFields = "spend,impressions,clicks,ctr,actions,action_values,reach,frequency,date_start,date_stop";
         const attrWindows = encodeURIComponent('["7d_click","1d_view"]');
@@ -876,21 +860,21 @@ Deno.serve(async (req) => {
             date_account_tz: dateStr,
           };
 
-          if (existing) {
-            await supabase.from("daily_metrics").update(metricsPayload).eq("id", existing.id);
-          } else {
-            await supabase.from("daily_metrics").insert({
-              client_id: clientId,
-              date: dateStr,
-              ...metricsPayload,
-            });
+          // Account-level rows are not a client total when several accounts are enabled.
+          // The campaign-day store + audited canonical materialisation owns that rollup.
+          if (reportingAccounts.length === 1) {
+            const { error: writeError } = await supabase.from('daily_metrics').upsert({
+              client_id: clientId, date: dateStr, ...metricsPayload,
+            }, { onConflict: 'client_id,date' });
+            if (writeError) throw writeError;
+            dailyRows++;
+            totalRowsWritten++;
           }
-          dailyRows++;
-          totalRowsWritten++;
         }
         console.log(`Upserted ${dailyRows} daily metric rows`);
       } catch (dailyErr) {
-        console.error("Daily insights fetch error (non-fatal):", dailyErr);
+        partialErrors.push("Daily insights incomplete");
+        console.error("Daily insights fetch error:", dailyErr);
       }
 
       // ── 3. Fetch Ad Sets ──
@@ -1190,14 +1174,16 @@ Deno.serve(async (req) => {
           }).eq("client_id", clientId).eq("meta_ad_id", adId);
         }
       } catch (insightErr) {
-        console.error("Per-entity insights fetch error (non-fatal):", insightErr);
+        partialErrors.push("Per-entity insights incomplete");
+        console.error("Per-entity insights fetch error:", insightErr);
       }
 
       // ── 6. CRM Attribution ──
       try {
         await attributeCRMData(supabase, clientId, startDate, endDate);
       } catch (attrErr) {
-        console.error("CRM attribution error (non-fatal):", attrErr);
+        partialErrors.push("CRM attribution incomplete");
+        console.error("CRM attribution error:", attrErr);
       }
 
       // Update sync timestamp and streak
@@ -1220,7 +1206,7 @@ Deno.serve(async (req) => {
         }
       }
 
-      await supabase.from("client_settings").upsert({
+      if (!partialErrors.length) await supabase.from("client_settings").upsert({
         client_id: clientId,
         meta_ads_sync_enabled: true,
         meta_ads_last_sync: new Date().toISOString(),
@@ -1232,7 +1218,8 @@ Deno.serve(async (req) => {
       if (syncRunId) {
         await supabase.from("sync_runs").update({
           finished_at: new Date().toISOString(),
-          status: "completed",
+          status: partialErrors.length ? "partial" : "completed",
+          error_message: partialErrors.length ? partialErrors.join('; ') : null,
           rows_written: totalRowsWritten,
           metadata: { startDate, endDate, campaigns: campaigns.length, adSets: adSets.length, ads: ads.length, dailyMetrics: dailyRows, metaApiCalls: metaApiCallCount, timezone: accountTz },
         }).eq("id", syncRunId);
@@ -1253,7 +1240,9 @@ Deno.serve(async (req) => {
       }
 
       return new Response(JSON.stringify({
-        success: true,
+        success: partialErrors.length === 0,
+        partial: partialErrors.length > 0,
+        errors: partialErrors,
         campaigns: campaigns.length,
         adSets: adSets.length,
         ads: ads.length,

@@ -1,3 +1,4 @@
+import { materializeCanonicalCrm } from '../_shared/reportingIntegrity.ts';
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
 const corsHeaders = {
@@ -65,80 +66,13 @@ Deno.serve(async (req) => {
     const summary: Array<{ clientId: string; name: string; daysUpdated: number; errors: string[] }> = [];
 
     for (const client of clients) {
-      const result = { clientId: client.id, name: client.name, daysUpdated: 0, errors: [] as string[] };
-
-      const { data: rows, error: viewErr } = await supabase
-        .from("v_daily_funnel_day")
-        .select("*")
-        .eq("client_id", client.id)
-        .gte("date", startDate)
-        .lte("date", endDate);
-
-      if (viewErr) {
-        result.errors.push(viewErr.message);
-        summary.push(result);
-        continue;
-      }
-
-      const byDate = new Map<string, any>();
-      for (const r of rows || []) byDate.set(r.date, r);
-
-      for (let d = startDate; d <= endDate; d = addDays(d, 1)) {
-        const r = byDate.get(d) || {};
-        const leadsTotal = Number(r.leads_total || 0);
-        const leadsBad = Number(r.leads_bad || 0);
-        const discoveryBooked = Number(r.discovery_booked || 0);
-        const discoveryShowed = Number(r.discovery_showed || 0);
-        const discoveryEligible = Number(r.discovery_eligible || 0);
-        const reconnectBooked = Number(r.reconnect_booked || 0);
-        const reconnectShowed = Number(r.reconnect_showed || 0);
-        const commitments = Number(r.commitments || 0);
-        const commitmentDollars = Number(r.commitment_dollars || 0);
-        const fundedCount = Number(r.funded_count || 0);
-        const fundedDollars = Number(r.funded_dollars || 0);
-        const spend = Number(r.spend || 0);
-
-        const { error: upsertError } = await supabase
-          .from("daily_metrics")
-          .upsert({
-            client_id: client.id,
-            date: d,
-            // acquisition
-            leads: leadsTotal,
-            spam_leads: leadsBad,
-            leads_created: leadsTotal,
-            ad_spend: spend,
-            impressions: Number(r.impressions || 0),
-            clicks: Number(r.clicks || 0),
-            ctr: Number(r.ctr || 0),
-            // calls
-            calls: discoveryBooked,
-            calls_scheduled: discoveryEligible,
-            showed_calls: discoveryShowed,
-            calls_showed: discoveryShowed,
-            reconnect_calls: reconnectBooked,
-            reconnect_showed: reconnectShowed,
-            // revenue
-            commitments,
-            commitments_on_day: commitments,
-            commitment_dollars: commitmentDollars,
-            funded_investors: fundedCount,
-            funded_on_day: fundedCount,
-            funded_dollars: fundedDollars,
-            updated_at: new Date().toISOString(),
-          }, { onConflict: "client_id,date", ignoreDuplicates: false });
-
-        if (upsertError) result.errors.push(`${d}: ${upsertError.message}`);
-        else result.daysUpdated++;
-      }
-
-      console.log(`[recalculate-daily-metrics] ${client.name}: ${result.daysUpdated} days, ${result.errors.length} errors`);
-      summary.push(result);
+      const materialized = await materializeCanonicalCrm(supabase, client.id, startDate, endDate, true);
+      summary.push({ clientId: client.id, name: client.name, ...materialized });
     }
 
     const totalUpdated = summary.reduce((s, c) => s + c.daysUpdated, 0);
     const totalErrors = summary.reduce((s, c) => s + c.errors.length, 0);
-    return { success: true, summary, totalUpdated, totalErrors, startDate, endDate };
+    return { success: totalErrors === 0, summary, totalUpdated, totalErrors, startDate, endDate };
   };
 
   const dayCount = Math.round(
