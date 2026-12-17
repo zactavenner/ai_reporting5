@@ -3,7 +3,8 @@
 - [x] Unify account-scoped reporting/audit reads with bounded retries and preserve history on failure.
 - [x] Verify all 17 clients: 24/25 mapped accounts accessible, 16/17 complete; InjuryPro has one denied account.
 - [x] Apply and read back 139 positive spend corrections with exact Meta/sheet agreement and retained prior rows.
-- [ ] Finish audited positive campaign-spend backfill and independent readback.
+- [x] Finish audited positive campaign-spend backfill: 6,170 rows, 141 retained audit batches, 6,170 independent database readbacks; 139 daily spend fields also read back.
+- [ ] Full certification remains blocked by disputed/missing sheet and CRM evidence, one InjuryPro account, and HPA history before December 2023.
 - [x] Check 15 public yearly reports against actual sheet totals and chart presence; PAVE/Clear Summit and private reports require existing sign-in.
 - [ ] Restore the denied InjuryPro mapped account (requires its Meta owner to grant ads_read); ordinary tokens work elsewhere, IWP uses Zac’s authorized connection.
 

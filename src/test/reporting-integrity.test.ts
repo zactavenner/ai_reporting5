@@ -20,7 +20,7 @@ function store(source: any[], old: any[], auditFails = false) {
     };
     const q: any = {
       select:()=>q,eq:()=>q,gte:()=>q,lte:()=>q,order:()=>q,
-      range:async()=>result(),single:async()=>result(),
+      range:async(from:number,to:number)=>{const r=result();return {...r,data:Array.isArray(r.data)?r.data.slice(from,to+1):r.data};},single:async()=>result(),
       insert:(p:any)=>{action='insert';payload=p;state.audits.push(p);return q;},
       upsert:(p:any)=>{action='upsert';payload=p;return q;},update:()=>q,
       then:(resolve:any,reject:any)=>Promise.resolve(result()).then(resolve,reject),
@@ -29,6 +29,11 @@ function store(source: any[], old: any[], auditFails = false) {
   return {sb,state};
 }
 describe('reporting integrity', () => {
+  it('continues after short server-capped pages until a verified empty read', async () => {
+    const rows=[1,2,3,4,5];const offsets:number[]=[];
+    const result=await completeReportRows(()=>({range:async(from:number)=>{offsets.push(from);return {data:rows.slice(from,from+2),error:null};}}),1000);
+    expect(result).toEqual(rows);expect(offsets).toEqual([0,2,4,5]);
+  });
   it.each(['Downsteam Fund', 'Downstream Fund', 'JJ Dental', 'NorthStrive®', 'retireatlas.com'])('leaves %s out of targeted remediation', name => {
     expect(reportingRemediationAllowed({name})).toBe(false);
   });
@@ -56,7 +61,7 @@ describe('reporting integrity', () => {
     expect(reportingCheckWindow('weekly',new Date('2026-03-09T07:00:00Z'))).toEqual({startDate:'2026-03-02',endDate:'2026-03-08'});
   });
   it('reads all pages and rejects an incomplete subsequent page', async () => {
-    const build = () => ({ range: async (from: number) => from === 0 ? { data:[1,2],error:null } : {data:[3],error:null} });
+    const build = () => ({ range: async (from: number) => from === 0 ? { data:[1,2],error:null } : from === 2 ? {data:[3],error:null} : {data:[],error:null} });
     expect(await completeReportRows(build,2)).toEqual([1,2,3]);
     await expect(completeReportRows(() => ({range:async (from:number)=>from===0?{data:[1,2]}:{error:new Error('failed page')}}),2)).rejects.toThrow('failed page');
   });

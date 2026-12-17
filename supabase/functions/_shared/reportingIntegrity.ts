@@ -30,12 +30,13 @@ export function compareReportingDays(source: any[], stored: any[], fields: Recor
 /** Complete reads only: callers must never turn a failed page into a partial total. */
 export async function completeReportRows<T = any>(build: () => any, pageSize = 1000): Promise<T[]> {
   const rows: T[] = [];
-  for (let offset = 0; ; offset += pageSize) {
+  for (let offset = 0; ;) {
     const { data, error } = await build().range(offset, offset + pageSize - 1);
     if (error) throw error;
     if (!Array.isArray(data)) throw new Error('Reporting read returned no result');
     rows.push(...data);
-    if (data.length < pageSize) return rows;
+    if (data.length === 0) return rows;
+    offset += data.length; // A lower server cap must not truncate historical reads.
   }
 }
 
