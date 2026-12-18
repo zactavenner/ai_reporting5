@@ -503,6 +503,8 @@ async function fetchGHLContacts(
   try {
     const body: Record<string, any> = {
       locationId,
+      // GHL v2 /contacts/search now rejects `limit` with 422
+      // ("property limit should not exist"); only pageLimit is accepted.
       pageLimit: limit,
       page: page || 1,
     };
