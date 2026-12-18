@@ -1,4 +1,5 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
+import { refreshCalendarMetrics } from './metrics.ts';
 import { resolveShowed } from '../_shared/appointmentShowed.ts';
 import { createClient } from "npm:@supabase/supabase-js@2";
 
@@ -597,10 +598,12 @@ serve(async (req) => {
 
     console.log(`Calendar sync complete for ${client.name}: created=${result.created}, updated=${result.updated}, skipped=${result.skipped}, statusChanges=${result.statusChanges}`);
 
+    // Use the database ID for both refresh paths, including mixed-case UUID input.
+    const refreshMetrics = () => refreshCalendarMetrics(client.id, id => recalculateClientMetrics(supabase, id));
     // Fix 4: Recalculate metrics for dates with status changes
     if (datesWithStatusChanges.size > 0) {
       console.log(`[sync-calendar] Recalculating metrics for ${datesWithStatusChanges.size} dates with status changes`);
-      await recalculateClientMetrics(supabase, clientId);
+      await refreshMetrics();
     }
 
     // ============================================================
@@ -672,7 +675,7 @@ serve(async (req) => {
 
     // Recalculate daily_metrics for this client
     console.log(`Recalculating daily_metrics for ${client.name}...`);
-    await recalculateClientMetrics(supabase, clientId);
+    await refreshMetrics();
 
     return new Response(
       JSON.stringify({

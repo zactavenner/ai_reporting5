@@ -1,3 +1,4 @@
+import { refreshCalendarMetrics } from '../../supabase/functions/sync-calendar-appointments/metrics';
 import { describe, expect, it } from 'vitest';
 import { canonicalCrmPatch, compareReportingDays, completeMetaPages, completeReportRows, historicalReduction, materializeCanonicalCrm, metaLeadCount, preserveCapitalHistory, reportDate, reportingCheckWindow, reportingMetaAccounts, reportingRemediationAllowed, shiftReportDate } from '../../supabase/functions/_shared/reportingIntegrity';
 
@@ -125,5 +126,22 @@ describe('reporting integrity', () => {
     const {sb,state}=store([row],[{...canonicalCrmPatch(row),leads:42}]);
     const result=await materializeCanonicalCrm(sb,'A','2026-12-01','2026-12-02');
     expect(result.errors[0]).toContain('withheld');expect(state.metrics[0].leads).toBe(42);expect(state.writes).toBe(0);
+  });
+});
+
+
+describe('calendar metric ownership', () => {
+  it('keeps both calendar refresh paths from overwriting InjuryPro Pacific counts', async () => {
+    const writes: string[] = [];
+    const legacy = async (id: string) => { writes.push(id); };
+    const ipc = 'a6212f58-0f1d-4d6a-9c1a-0e67163bb6a8';
+    const booked = '2026-11-29T01:28:01Z';
+    expect(reportDate(booked)).toBe('2026-11-28');
+    expect(booked.split('T')[0]).toBe('2026-11-29');
+    await refreshCalendarMetrics(ipc, legacy);
+    await refreshCalendarMetrics(ipc, legacy);
+    expect(writes).toEqual([]);
+    await refreshCalendarMetrics('other-client', legacy);
+    expect(writes).toEqual(['other-client']);
   });
 });
