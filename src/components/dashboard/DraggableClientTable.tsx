@@ -53,7 +53,7 @@ import { ClientApiStatus } from '@/hooks/useApiConnectionTest';
 import { ApiConnectionStatus } from '@/components/settings/ApiConnectionStatus';
 import { SyncHistoryModal } from '@/components/dashboard/SyncHistoryModal';
 
-const SETTERS = ['Raquel', 'Mike', 'Terrance'];
+const SETTERS = ['Bryan', 'Terrance'];
 
 interface DraggableClientTableProps {
   clients: Client[];
