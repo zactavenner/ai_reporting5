@@ -3,7 +3,9 @@
 - [x] Lock the old Composio bridge to administrators.
 - [x] Two-day rolling re-check in the morning report run; December 1-27 re-checked (318 rows corrected, prior values kept).
 - [ ] Waiting on COMPOSIO_API_KEY (Project Settings → Secrets): then verify every mapped account through Composio.
-- [ ] Investing With Purpose older account 1830144494702222 stays excluded; counting it again and adding its December spend waits for Zac's go-ahead.
+- [x] Investing With Purpose older account 1830144494702222 counted again (Zac asked for all ad spend in the sheets).
+- [x] December 1-27 spend written to 17 client FB Spend tabs and read back; prior rows kept in /mnt/documents/.lovable/fb-spend-sheet-backup-2026-12-28.json. JJ Dental excluded; Ascend has no access.
+- [ ] Sheets only get the morning pull: the two-day re-check updates stored spend but not FB Spend tabs (offered, awaiting answer).
 - [ ] Daily spend was switched on for Investing With Purpose and Ascend after the Dec 28 morning run; check the first pull after the Dec 29 run.
 - [ ] Waiting on client Meta admins: partner "view performance" access for InjuryPro 1764715774596192, Ascend 1775642853533170, Land Value Alpha 687542664051992, Blue Capital 478773718246380.
 
