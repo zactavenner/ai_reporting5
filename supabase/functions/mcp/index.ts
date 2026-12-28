@@ -636,7 +636,7 @@ var post_report_review_default = defineTool24({
 });
 
 // src/lib/mcp/index.ts
-var projectRef = "jgwwmtuvjlmzapwqiabu";
+var projectRef = "";
 var mcp_default = defineMcp({
   name: "hpa-reporting-mcp",
   title: "HPA Reporting",
