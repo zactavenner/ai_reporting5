@@ -23,7 +23,7 @@ Deno.serve(async req=>{
   }
   try{
     const clients=await completeReportRows(()=>{
-      let q=sb.from('clients').select('id,name,meta_ad_account_id,meta_ad_account_ids,meta_access_token,meta_system_user_token').eq('status','active').order('id');
+      let q=sb.from('clients').select('id,name,meta_ad_account_id,meta_ad_account_ids,meta_access_token,meta_system_user_token').in('status',['active','onboarding','paused']).order('id');
       if(body.client_id)q=q.eq('id',body.client_id);return q;
     });
     const results=[];
@@ -39,11 +39,11 @@ Deno.serve(async req=>{
           url.searchParams.set('time_range',JSON.stringify({since:body.from,until:body.to}));
           url.searchParams.set('time_increment','1');url.searchParams.set('limit','500');
           const days=await completeMetaPages(url,u=>reader.fetch(u),'date_start');
-          accounts.push({account_id:id,account_name:info.name,currency:info.currency,timezone:info.timezone_name,state:'accessible',source:reader.source,expires_at:reader.expiresAt,expiry_state:metaExpiryState(reader.expiresAt),from:body.from,to:body.to,days,total_spend:days.reduce((s,r)=>s+Number(r.spend),0)});
-        }catch(e){accounts.push({account_id:id,state:'unavailable',message:e instanceof Error?e.message:'Source unavailable'});}
+          accounts.push({account_id:id,account_name:info.name,currency:info.currency,timezone:info.timezone_name,state:'accessible',source:reader.source,composio:reader.composioState(id),expires_at:reader.expiresAt,expiry_state:metaExpiryState(reader.expiresAt),from:body.from,to:body.to,days,total_spend:days.reduce((s,r)=>s+Number(r.spend),0)});
+        }catch(e){accounts.push({account_id:id,state:'unavailable',composio:reader.composioState(id),message:e instanceof Error?e.message:'Source unavailable'});}
       }
       results.push({client_id:c.id,client_name:c.name,accounts,evidence:reader.evidence,complete:reader.accounts.length>0&&accounts.every(a=>a.state==='accessible')});
     }
-    return json({from:body.from,to:body.to,checked_at:new Date().toISOString(),results});
+    return json({composio_configured:Boolean(Deno.env.get('COMPOSIO_API_KEY')),from:body.from,to:body.to,checked_at:new Date().toISOString(),results});
   }catch{return json({error:'reporting_health_unavailable'},500);}
 });

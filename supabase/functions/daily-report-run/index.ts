@@ -328,6 +328,17 @@ Deno.serve(async (req) => {
           });
         }
 
+        // Meta restates recent spend: re-check the two earlier days. Audited and
+        // non-blocking; any failure leaves stored history exactly as it was.
+        let metaReconcile: Record<string, unknown> | null = null;
+        if (metaActive) {
+          const again = await invoke('meta-reporting-backfill', {
+            client_id: client.id, from: addDays(reportDate, -2), to: reportDate, apply: true, reason: 'rolling',
+          }, 60_000);
+          const b: any = again.body;
+          metaReconcile = { ok: again.ok, http_status: again.status, changed_rows: b?.written_rows ?? 0, skipped: b?.skipped === true };
+        }
+
         const syncDetail: Record<string, unknown> = {};
         const syncPartials: Array<{ source: string; errors: string[] }> = [];
         for (const [name, res] of required) {
@@ -347,6 +358,7 @@ Deno.serve(async (req) => {
           else if (name === 'crm_contacts_opportunities') syncEvidence.crm = true;
           else if (name === 'calendar_appointments') syncEvidence.calendar = true;
         }
+        if (metaReconcile) syncDetail.meta_reconcile = metaReconcile;
         stage('sync', syncFailures.length === 0 ? (syncPartials.length ? 'partial' : 'ok') : 'error', syncDetail);
         for (const p of syncPartials) {
           anomalyQueue.push({

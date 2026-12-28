@@ -555,9 +555,11 @@ Deno.serve(async (req) => {
       const sourceFailed = group.some(a => failedAccounts.has(`${cid}:${a.ad_account_id}`));
       const failed = sourceFailed || group.some(a => failedSyncAccounts.has(`${cid}:${a.ad_account_id}`));
       const expiry = group[0]?.reader.expiresAt;
+      // Surface a silent fallback: the pull worked, but not through Composio.
+      const composioMissed = group.some(a => !['accessible', 'not_configured', 'not_checked'].includes(a.reader.composioState(a.ad_account_id.replace('act_', ''))));
       await sb.from('integration_status').upsert({ client_id: cid, integration_name: 'meta_ads',
         is_connected: !sourceFailed, last_sync_status: failed ? 'failed' : 'success',
-        last_error_message: failed ? 'Reporting sync incomplete; retained history and last success preserved' : metaExpiryState(expiry) === 'expires_soon' ? 'Meta reporting credential expires within seven days' : null,
+        last_error_message: failed ? 'Reporting sync incomplete; retained history and last success preserved' : composioMissed ? 'Composio could not read an ad account; saved Meta access was used' : metaExpiryState(expiry) === 'expires_soon' ? 'Meta reporting credential expires within seven days' : null,
         updated_at: new Date().toISOString(),
         ...(!failed ? { last_sync_at: new Date().toISOString() } : {}),
         ...(expiry ? { token_expires_at: expiry } : {}),

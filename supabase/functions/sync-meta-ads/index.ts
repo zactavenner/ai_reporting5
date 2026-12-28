@@ -1,6 +1,7 @@
 import { reportingMetaAccounts, completeReportRows } from '../_shared/reportingIntegrity.ts';
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { legacyChain, resolveClientMetaToken } from "../_shared/metaSystemToken.ts";
+import { createMetaReportingReader } from "../_shared/metaReporting.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -57,23 +58,31 @@ async function logMetaApiCall(
   }
 }
 
-async function fetchMeta(url: string, accessToken: string, label = "unknown"): Promise<MetaApiResponse> {
+// Ad-account reads go through the shared reporting reader (Composio first).
+// The saved token is only used for media lookups that are not account reads.
+type MetaAccess = { token: string; reader: Awaited<ReturnType<typeof createMetaReportingReader>> };
+
+async function fetchMeta(url: string, accessToken: MetaAccess, label = "unknown"): Promise<MetaApiResponse> {
   checkCallBudget(label);
   metaApiCallCount++;
   console.log(`Meta API call #${metaApiCallCount}/${META_API_CALL_LIMIT}: ${label}`);
 
-  const separator = url.includes("?") ? "&" : "?";
-  const fullUrl = `${url}${separator}access_token=${accessToken}`;
   const startedAt = Date.now();
 
   // Extract endpoint for logging (strip access token)
   const endpointForLog = url.replace(META_GRAPH_API_URL, "").split("?")[0];
-  const paramsForLog = Object.fromEntries(new URL(fullUrl).searchParams.entries());
+  const paramsForLog = Object.fromEntries(new URL(url).searchParams.entries());
   delete paramsForLog.access_token; // never log tokens
 
   let statusCode = 0;
   try {
-    const res = await fetch(fullUrl);
+    let res: Response;
+    if (new URL(url).pathname.includes("/act_")) {
+      res = await accessToken.reader.fetch(new URL(url));
+    } else {
+      if (!accessToken.token) throw new Error("No saved Meta access for this media lookup");
+      res = await fetch(`${url}${url.includes("?") ? "&" : "?"}access_token=${accessToken.token}`);
+    }
     statusCode = res.status;
     if (!res.ok) {
       const errBody = await res.text();
@@ -92,7 +101,7 @@ async function fetchMeta(url: string, accessToken: string, label = "unknown"): P
   }
 }
 
-async function fetchAllPages(url: string, accessToken: string, limit = 100, label = "unknown"): Promise<any[]> {
+async function fetchAllPages(url: string, accessToken: MetaAccess, limit = 100, label = "unknown"): Promise<any[]> {
   const all: any[] = [];
   let nextUrl: string | undefined = `${url}&limit=${limit}`;
   let page = 0;
@@ -115,7 +124,7 @@ async function fetchAllPages(url: string, accessToken: string, limit = 100, labe
 // (code:1 / HTTP 500) or rate-limits us. Always respects the global call budget.
 async function fetchInsightsAdaptive(
   builder: (since: string, until: string) => string,
-  accessToken: string,
+  accessToken: MetaAccess,
   startDate: string,
   endDate: string,
   label: string,
@@ -170,7 +179,7 @@ function resolveDateRange(startDate?: string, endDate?: string, tz?: string): { 
 // ── Timezone helper with 24h cache ──
 const tzCache = new Map<string, { tz: string; fetchedAt: number }>();
 
-async function getAdAccountTimezone(adAccountId: string, accessToken: string, supabase: any): Promise<string> {
+async function getAdAccountTimezone(adAccountId: string, accessToken: MetaAccess, supabase: any): Promise<string> {
   const cacheKey = adAccountId;
   const cached = tzCache.get(cacheKey);
   const now = Date.now();
@@ -723,7 +732,7 @@ Deno.serve(async (req) => {
       // Get client's Meta credentials
       const { data: client, error: clientErr } = await supabase
         .from("clients")
-        .select("meta_access_token, meta_ad_account_id, name")
+        .select("id, meta_access_token, meta_system_user_token, meta_ad_account_id, meta_ad_account_ids, name")
         .eq("id", clientId)
         .single();
 
@@ -749,17 +758,16 @@ Deno.serve(async (req) => {
       const tk = await resolveClientMetaToken(supabase, clientId, "sync-meta-ads", {
         legacy: legacyChain([["client", client.meta_access_token], ["master", Deno.env.get("META_SHARED_ACCESS_TOKEN")]]),
       });
-      if (!tk.token) {
-        throw new Error("No Meta access token available (client token and shared token both missing).");
-      }
       const adAccountId = effectiveAccountId.startsWith("act_")
         ? effectiveAccountId
         : `act_${effectiveAccountId}`;
-      // System user token rejected for this account → whole sync uses the user token.
-      const accessToken = await tk.preflight((t) => `${META_GRAPH_API_URL}/${adAccountId}?fields=id&access_token=${t}`);
-      if (!accessToken) {
-        throw new Error("No Meta access token available (client token and shared token both missing).");
-      }
+      // Saved token (if any still works) is kept only for video source lookups.
+      let savedToken = "";
+      try {
+        if (tk.token) savedToken = await tk.preflight((t) => `${META_GRAPH_API_URL}/${adAccountId}?fields=id&access_token=${t}`) || "";
+      } catch { savedToken = ""; }
+      const reader = await createMetaReportingReader(supabase, client, "sync-meta-ads");
+      const accessToken: MetaAccess = { token: savedToken, reader };
 
       console.log(`Syncing Meta Ads for ${client.name} (${adAccountId})`);
 

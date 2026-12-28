@@ -1,9 +1,10 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { authorizeOperator } from "../_shared/operatorAuth.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers":
-    "authorization, x-client-info, apikey, content-type, x-supabase-client-platform, x-supabase-client-platform-version, x-supabase-client-runtime, x-supabase-client-runtime-version",
+    "authorization, x-client-info, apikey, content-type, x-dashboard-token, x-supabase-client-platform, x-supabase-client-platform-version, x-supabase-client-runtime, x-supabase-client-runtime-version",
 };
 
 Deno.serve(async (req) => {
@@ -12,7 +13,13 @@ Deno.serve(async (req) => {
   }
 
   try {
-    const { action, userId, toolkits, tool_name, tool_args } = await req.json();
+    const payload = await req.json();
+    // This bridge can run any tool on the agency's Composio key: administrators only.
+    const auth = await authorizeOperator(req, createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!), createClient, payload);
+    if (!auth.ok) {
+      return new Response(JSON.stringify({ error: auth.error }), { status: auth.status, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    }
+    const { action, userId, toolkits, tool_name, tool_args } = payload;
 
     // Get Composio API key from secrets or agency_settings
     let composioKey = Deno.env.get("COMPOSIO_API_KEY");

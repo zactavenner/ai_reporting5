@@ -21,7 +21,7 @@ describe('scoped Meta reporting',()=>{
  });
  it('rejects foreign accounts, hosts, and mutation targets',()=>{
   expect(()=>assertMetaReportingTarget(target,['123'])).not.toThrow();
-  for(const u of ['https://graph.facebook.com/v21.0/act_456/insights','https://evil.example/v21.0/act_123/insights','https://graph.facebook.com/v21.0/act_123/campaigns']) expect(()=>assertMetaReportingTarget(new URL(u),['123'])).toThrow();
+  for(const u of ['https://graph.facebook.com/v21.0/act_456/insights','https://evil.example/v21.0/act_123/insights','https://graph.facebook.com/v21.0/act_123/leadgen_forms']) expect(()=>assertMetaReportingTarget(new URL(u),['123'])).toThrow();
  });
  it('reads real expiry metadata once per credential without returning credential material',async()=>{
   let debugCalls=0;

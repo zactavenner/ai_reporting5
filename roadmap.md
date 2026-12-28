@@ -1,3 +1,10 @@
+# Composio for Meta reporting (Dec 28)
+- [x] Composio-first reading for daily spend, health, backfill, audit and dashboard ad syncs; saved access as per-account fallback; tests (118 passing).
+- [x] Lock the old Composio bridge to administrators.
+- [x] Two-day rolling re-check in the morning report run; December 1-27 re-checked (318 rows corrected, prior values kept).
+- [ ] Waiting on COMPOSIO_API_KEY (Project Settings → Secrets): then verify every mapped account through Composio.
+- [ ] Waiting on client Meta admins: partner "view performance" access for InjuryPro 1764715774596192, Ascend 1775642853533170, Land Value Alpha 687542664051992, Blue Capital 478773718246380.
+
 # Meta reconnection and historical follow-up (Dec 12)
 - [x] Confirm actual audit vs reporting credentials and sanctioned connection access.
 - [x] Unify account-scoped reporting/audit reads with bounded retries and preserve history on failure.

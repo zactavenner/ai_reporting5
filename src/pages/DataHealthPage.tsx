@@ -48,6 +48,16 @@ function StatusBadge({ status }: { status: string | null }) {
   return <Badge className={map[status] ?? ''} variant="outline">{status}</Badge>;
 }
 
+const composioLabel: Record<string, string> = {
+  accessible: 'Composio can read',
+  not_configured: 'Composio key not added yet',
+  account_access_required: 'Composio has no access to this account',
+  composio_key_invalid: 'Composio key rejected',
+  composio_connection_unavailable: 'Composio connection unavailable',
+  reauthorization_required: 'Composio connection needs re-authorizing',
+  rate_limited: 'Composio busy, try later',
+};
+
 export default function DataHealthPage() {
   const [loading, setLoading] = useState(true);
   const [rows, setRows] = useState<HealthRow[]>([]);
@@ -162,7 +172,7 @@ export default function DataHealthPage() {
         </div>
         {metaHealth.map(client => <div key={client.client_id} className="text-sm border-t pt-2">
           <span className="font-medium">{client.client_name}</span> · {client.complete ? 'Accessible' : 'Unavailable — authorization or account access required'}
-          {client.accounts.map((account:any) => <p key={account.account_id} className="text-xs text-muted-foreground">{account.account_name || 'Mapped Meta account'} · {account.source === 'meta_connection' ? 'Zac’s Meta connection' : account.source || 'No working source'} · {account.state} · {account.expiry_state === 'expires_soon' ? 'Credential expires within seven days' : account.expiry_state === 'unknown' ? 'Expiry not verified' : account.expiry_state || ''} {account.message || ''}</p>)}
+          {client.accounts.map((account:any) => <p key={account.account_id} className="text-xs text-muted-foreground">{account.account_name || 'Mapped Meta account'} · {account.source === 'composio' ? 'Read through Composio' : account.source === 'meta_connection' ? 'Zac’s Meta connection' : account.source ? 'Saved Meta access' : 'No working source'} · {composioLabel[account.composio] || 'Composio could not read this account'} · {account.state} · {account.expiry_state === 'expires_soon' ? 'Credential expires within seven days' : account.expiry_state === 'unknown' ? 'Expiry not verified' : account.expiry_state || ''} {account.message || ''}</p>)}
         </div>)}
       </Card>
 

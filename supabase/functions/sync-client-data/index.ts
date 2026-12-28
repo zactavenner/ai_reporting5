@@ -1,5 +1,5 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
-import { legacyChain, resolveClientMetaToken } from '../_shared/metaSystemToken.ts';
+import { createMetaReportingReader } from '../_shared/metaReporting.ts';
 import { resolveShowed } from '../_shared/appointmentShowed.ts';
 import { completeMetaPages, materializeCanonicalCrm, reportDate, reportingMetaAccounts } from '../_shared/reportingIntegrity.ts';
 import { createClient } from "npm:@supabase/supabase-js@2";
@@ -165,7 +165,7 @@ serve(async (req) => {
 
       try {
         // Sync Meta Ads data
-        if (client.meta_ad_account_id && client.meta_access_token) {
+        if (client.meta_ad_account_id) {
           try {
             const metaResult = await syncMetaAds(supabase, client);
             syncResult.meta_synced = true;
@@ -252,21 +252,12 @@ async function syncMetaAds(supabase: any, client: any): Promise<void> {
     until: today.toISOString().split('T')[0],
   };
 
-  // Pinned to v21.0 via shared helper (see _shared/meta.ts)
-  const tk = await resolveClientMetaToken(supabase, client.id, 'sync-client-data', {
-    legacy: legacyChain([['client', client.meta_access_token]]),
-  });
-  const insightsUrl = (t: string) => `https://graph.facebook.com/v21.0/act_${client.meta_ad_account_id}/insights?` +
-    `fields=spend,impressions,clicks,ctr,actions&` +
-    `time_range={"since":"${dateRange.since}","until":"${dateRange.until}"}&` +
-    `time_increment=1&` +
-    `access_token=${t}`;
-
-  const initialUrl = new URL(insightsUrl(''));
-  initialUrl.searchParams.delete('access_token');
-  const insights: MetaInsight[] = await completeMetaPages(initialUrl, page => tk.fetch(token => {
-    const url = new URL(page); url.searchParams.set('access_token', token); return url.toString();
-  }), 'date_start');
+  const reader = await createMetaReportingReader(supabase, client, 'sync-client-data');
+  const initialUrl = new URL(`https://graph.facebook.com/v21.0/act_${String(client.meta_ad_account_id).replace(/^act_/, '')}/insights`);
+  initialUrl.searchParams.set('fields', 'spend,impressions,clicks,ctr,actions');
+  initialUrl.searchParams.set('time_range', JSON.stringify(dateRange));
+  initialUrl.searchParams.set('time_increment', '1');
+  const insights: MetaInsight[] = await completeMetaPages(initialUrl, page => reader.fetch(page), 'date_start');
   const { data: roster, error: rosterError } = await supabase.from('client_ad_accounts')
     .select('client_id,provider,provider_account_id,rollup_enabled,status').eq('client_id', client.id).eq('provider', 'meta');
   if (rosterError) throw rosterError;

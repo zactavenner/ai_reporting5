@@ -2,8 +2,8 @@
 // and upserts into public.meta_ad_daily_insights.
 // Called by sync-meta-ads-daily (fire-and-forget) and available for backfill.
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.45.0";
-import { resolveClientMetaToken } from "../_shared/metaSystemToken.ts";
-import { META_GRAPH_BASE, metaFetch, resolveMetaToken } from "../_shared/meta.ts";
+import { createMetaReportingReader } from "../_shared/metaReporting.ts";
+import { completeMetaPages } from "../_shared/reportingIntegrity.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -59,52 +59,39 @@ function extractVideo(actions: any[] | undefined, video: any[] | undefined, keyC
   return scan(actions) || scan(video);
 }
 
-async function fetchAllPages(url: string) {
-  const rows: any[] = [];
-  let next: string | null = url;
-  let guard = 0;
-  while (next && guard < 50) {
-    const res = await metaFetch(next);
-    if (!res.ok) {
-      const t = await res.text();
-      throw new Error(`Meta ${res.status}: ${t.slice(0, 300)}`);
-    }
-    const body = await res.json();
-    if (Array.isArray(body?.data)) rows.push(...body.data);
-    next = body?.paging?.next ?? null;
-    guard++;
-  }
-  return rows;
-}
-
 async function syncClient(sb: any, client: any, days: number, startDate?: string, endDate?: string) {
-  const tk = await resolveClientMetaToken(sb, client, "sync-meta-ad-daily-insights");
-  if (!tk.token) return { rows: 0, skipped: "no_token" };
-  const acct = String(client.meta_ad_account_id);
-  const acctPath = acct.startsWith("act_") ? acct : `act_${acct}`;
-  const token = await tk.preflight((t) => `${META_GRAPH_BASE}/${acctPath}?fields=id&access_token=${encodeURIComponent(t)}`);
-  if (!token) return { rows: 0, skipped: "no_token" };
-
   const end = endDate ? new Date(`${endDate}T00:00:00Z`) : new Date();
   const start = startDate ? new Date(`${startDate}T00:00:00Z`) : new Date(end.getTime() - (days - 1) * 86400_000);
   if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || start > end) {
     throw new Error("Invalid Meta daily insights date range");
   }
-  const url = new URL(`${META_GRAPH_BASE}/${acctPath}/insights`);
-  url.searchParams.set("level", "ad");
-  url.searchParams.set("time_increment", "1");
-  url.searchParams.set("time_range", JSON.stringify({ since: ymd(start), until: ymd(end) }));
-  url.searchParams.set(
-    "fields",
-    "date_start,ad_id,adset_id,campaign_id,spend,impressions,reach,frequency,clicks,inline_link_clicks,ctr,cpc,cpm,actions,video_thruplay_watched_actions",
-  );
-  // Inherit each ad set's attribution setting so numbers match Ads Manager.
-  url.searchParams.set("use_unified_attribution_setting", "true");
-  url.searchParams.set("limit", "500");
-  url.searchParams.set("access_token", token);
+  const reader = await createMetaReportingReader(sb, client, "sync-meta-ad-daily-insights");
+  if (!reader.accounts.length) return { rows: 0, skipped: "no_account" };
 
-  const data = await fetchAllPages(url.toString());
-  if (!data.length) return { rows: 0 };
+  // One unreadable account must not block the others; its stored rows stay as they are.
+  const data: any[] = [];
+  const failed: string[] = [];
+  for (const account of reader.accounts) {
+    const url = new URL(`https://graph.facebook.com/v21.0/act_${account}/insights`);
+    url.searchParams.set("level", "ad");
+    url.searchParams.set("time_increment", "1");
+    url.searchParams.set("time_range", JSON.stringify({ since: ymd(start), until: ymd(end) }));
+    url.searchParams.set(
+      "fields",
+      "date_start,ad_id,adset_id,campaign_id,spend,impressions,reach,frequency,clicks,inline_link_clicks,ctr,cpc,cpm,actions,video_thruplay_watched_actions",
+    );
+    // Inherit each ad set's attribution setting so numbers match Ads Manager.
+    url.searchParams.set("use_unified_attribution_setting", "true");
+    url.searchParams.set("limit", "500");
+    try {
+      data.push(...await completeMetaPages(url, (page) => reader.fetch(page), ["date_start", "ad_id"]));
+    } catch (e) {
+      failed.push(`${account}: ${(e as Error).message}`);
+    }
+  }
+  if (failed.length === reader.accounts.length) throw new Error(failed.join("; "));
+  const partial = failed.length ? { failed_accounts: failed } : {};
+  if (!data.length) return { rows: 0, ...partial };
 
   const rows = data.map((d) => {
     const leads = extractLeads(d.actions);
@@ -147,7 +134,7 @@ async function syncClient(sb: any, client: any, days: number, startDate?: string
     if (error) throw new Error(error.message);
     inserted += chunk.length;
   }
-  return { rows: inserted };
+  return { rows: inserted, ...partial };
 }
 
 Deno.serve(async (req) => {
@@ -158,7 +145,7 @@ Deno.serve(async (req) => {
   try { body = await req.json(); } catch { /* allow empty */ }
   const days = Math.max(1, Math.min(90, body.days ?? 7));
 
-  let q = sb.from("clients").select("id, name, meta_ad_account_id, meta_access_token, meta_system_user_token, meta_token_type")
+  let q = sb.from("clients").select("id, name, meta_ad_account_id, meta_ad_account_ids, meta_access_token, meta_system_user_token, meta_token_type")
     .not("meta_ad_account_id", "is", null)
     .in("status", ["active", "onboarding"]);
   if (body.client_id) q = q.eq("id", body.client_id);
@@ -180,7 +167,7 @@ Deno.serve(async (req) => {
           client_id: c.id,
           endpoint: `insights?days=${days}`,
           error_message: msg.slice(0, 1000),
-        }).then(() => {}).catch(() => {});
+        }).then(() => {}, () => {});
         results.push({ client_id: c.id, name: c.name, error: msg });
       }
       await new Promise((r) => setTimeout(r, 2000));
