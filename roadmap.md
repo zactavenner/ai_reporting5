@@ -39,9 +39,10 @@
 # Roadmap — Setter rebuild (molded from PPS - Setting)
 
 # Meeting live transcription
+- Done: live meeting captions use tinyasr on-device; 10 tests pass and the real engine/model started in Chromium.
 - Done: shared live captions below Huddle and weekly meeting buttons, with microphone and participant capture indicators.
 - Done: recognition lifecycle and shared-audio routing tests; desktop/mobile caption panel checked with simulated recognition.
-- Open: verify real speech in a live meeting; test account cannot pass the dashboard password gate, and the sandbox browser speech service did not connect.
+- Open: verify real speech in a live meeting; the tinyasr engine/model and a silent live session were checked, but speech accuracy has not been tested.
 
 ## Done
 - Phase 1: Script & coach panel (client/agency scripts, objection replies), hot-lead flag + Hot queue tab, hotkeys 1–7 / H.

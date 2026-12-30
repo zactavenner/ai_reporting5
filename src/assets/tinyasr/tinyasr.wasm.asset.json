@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "asset_id": "f15651f3-166b-46ef-8dae-f977bec4cf32",
+  "project_id": "d5c2459b-e4a4-4451-8e06-661057c03e71",
+  "url": "/__l5e/assets-v1/f15651f3-166b-46ef-8dae-f977bec4cf32/tinyasr.wasm",
+  "r2_key": "a/v1/d5c2459b-e4a4-4451-8e06-661057c03e71/f15651f3-166b-46ef-8dae-f977bec4cf32/tinyasr.wasm",
+  "original_filename": "tinyasr.wasm",
+  "size": 885977,
+  "content_type": "application/wasm",
+  "created_at": "2026-12-30T19:17:09Z"
+}

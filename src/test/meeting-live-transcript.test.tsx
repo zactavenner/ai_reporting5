@@ -2,20 +2,20 @@
 import { act, cleanup, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useMeetingLiveTranscript, formatCaptionTime, type MeetingAudio } from '@/hooks/useMeetingLiveTranscript';
+import { joinTinyasrWords } from '@/lib/tinyasrLive';
 
-class FakeRecognition {
-  static instances: FakeRecognition[] = [];
-  continuous = false;
-  interimResults = false;
-  lang = '';
-  onstart: (() => void) | null = null;
-  onend: (() => void) | null = null;
-  onerror: ((event: { error: string }) => void) | null = null;
-  onresult: ((event: { resultIndex: number; results: Array<{ isFinal: boolean; 0: { transcript: string } }> }) => void) | null = null;
-  start = vi.fn();
-  abort = vi.fn();
-  constructor() { FakeRecognition.instances.push(this); }
-}
+const fake = vi.hoisted(() => ({ sessions: [] as any[] }));
+vi.mock('@/lib/tinyasrLive', async () => {
+  const actual = await vi.importActual<typeof import('@/lib/tinyasrLive')>('@/lib/tinyasrLive');
+  return {
+    ...actual,
+    startTinyasrLive: vi.fn((stream: MediaStream, callbacks: any) => {
+      const session = { stream, callbacks, stop: vi.fn() };
+      fake.sessions.push(session);
+      return session;
+    }),
+  };
+});
 
 function stream(id: string) {
   const track = Object.assign(new EventTarget(), { id, kind: 'audio', readyState: 'live' });
@@ -26,119 +26,89 @@ function fixture() {
   const audio: MeetingAudio = { mic: mic.stream, stream: mic.stream, participants: null };
   return { mic, mixed, participants, audio };
 }
-const latest = () => FakeRecognition.instances[FakeRecognition.instances.length - 1];
+const latest = () => fake.sessions[fake.sessions.length - 1];
 
-beforeEach(() => {
-  vi.useFakeTimers();
-  FakeRecognition.instances = [];
-  vi.stubGlobal('SpeechRecognition', FakeRecognition);
-  vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 Chrome/143.0.0.0');
-});
-afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers(); });
+beforeEach(() => { fake.sessions = []; });
+afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
-describe('Live meeting transcription', () => {
-  it('listens to my captured microphone and only reports listening after the service starts', () => {
-    const { audio, mic } = fixture();
+describe('Live meeting transcription with tinyasr', () => {
+  it('uses the captured microphone and only reports listening after the on-device session starts', () => {
+    const { audio } = fixture();
     const { result } = renderHook(() => useMeetingLiveTranscript(audio, 'huddle'));
-    expect(latest().start).toHaveBeenCalledWith(mic.track);
+    expect(latest().stream).toBe(audio.mic);
     expect(result.current.listening).toBe(false);
-    act(() => latest().onstart?.());
+    act(() => latest().callbacks.onReady());
     expect(result.current.listening).toBe(true);
+    expect(result.current.status).toBe('Listening · on-device');
   });
 
-  it('routes myself and other people through the combined audio track when call audio is added', () => {
+  it('routes myself and other people through the combined audio stream when call audio is added', () => {
     const { audio, mixed, participants } = fixture();
     const { result, rerender } = renderHook(({ input }) => useMeetingLiveTranscript(input, 'weekly'), { initialProps: { input: audio } });
-    const micRecognition = latest();
+    const first = latest();
     rerender({ input: { ...audio, stream: mixed.stream, participants: participants.stream } });
-    expect(micRecognition.abort).toHaveBeenCalled();
-    expect(latest().start).toHaveBeenCalledWith(mixed.track);
+    expect(first.stop).toHaveBeenCalled();
+    expect(latest().stream).toBe(mixed.stream);
     expect(result.current.participantsConnected).toBe(true);
   });
 
-  it('delivers final speech and replaces interim speech without duplicating previous results', () => {
+  it('delivers committed speech and replaces partial speech without duplicating previous results', () => {
     const { audio } = fixture();
     const { result } = renderHook(() => useMeetingLiveTranscript(audio, 'huddle'));
-    act(() => latest().onresult?.({ resultIndex: 0, results: [
-      { isFinal: true, 0: { transcript: 'My microphone is working.' } },
-      { isFinal: false, 0: { transcript: 'Another person' } },
-    ] }));
+    act(() => latest().callbacks.onEvents([
+      { type: 'commit', words: [{ text: 'My' }, { text: 'microphone' }, { text: 'is' }, { text: 'working.' }] },
+      { type: 'partial', open: [{ text: 'Another' }], tail: [{ text: 'person' }] },
+    ]));
     expect(result.current.lines).toEqual(['My microphone is working.']);
     expect(result.current.interim).toBe('Another person');
-    act(() => latest().onresult?.({ resultIndex: 1, results: [
-      { isFinal: true, 0: { transcript: 'My microphone is working.' } },
-      { isFinal: true, 0: { transcript: 'Another person is talking.' } },
-    ] }));
+    act(() => latest().callbacks.onEvents([
+      { type: 'commit', words: [{ text: 'Another' }, { text: 'person' }, { text: 'is' }, { text: 'talking.' }] },
+    ]));
     expect(result.current.lines).toEqual(['My microphone is working.', 'Another person is talking.']);
     expect(result.current.interim).toBe('');
-  });
-
-  it('never claims participant captions on a browser that ignores the audio track argument', () => {
-    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Version/18.0 Safari/605.1.15');
-    const { audio, mixed, participants } = fixture();
-    const input = { ...audio, stream: mixed.stream, participants: participants.stream };
-    const { result } = renderHook(() => useMeetingLiveTranscript(input, 'weekly'));
-    expect(FakeRecognition.instances).toHaveLength(0);
-    expect(result.current.listening).toBe(false);
-    expect(result.current.error).toBe(true);
   });
 
   it('stops recognition when recording finishes and ignores late results', () => {
     const { audio } = fixture();
     const { result, rerender } = renderHook(({ input }) => useMeetingLiveTranscript(input, 'huddle'), { initialProps: { input: audio as MeetingAudio | null } });
-    const old = latest(); const late = old.onresult;
+    const old = latest();
     rerender({ input: null });
-    act(() => late?.({ resultIndex: 0, results: [{ isFinal: true, 0: { transcript: 'Late speech' } }] }));
-    expect(old.abort).toHaveBeenCalled();
+    act(() => old.callbacks.onEvents([{ type: 'commit', words: [{ text: 'Late speech' }] }]));
+    expect(old.stop).toHaveBeenCalled();
     expect(result.current.lines).toEqual([]);
     expect(result.current.listening).toBe(false);
   });
 
-  it('shows failure without retrying denied permission automatically, then allows manual retry', () => {
+  it('shows failure without retrying automatically, then allows manual retry', () => {
     const { audio } = fixture();
     const { result } = renderHook(() => useMeetingLiveTranscript(audio, 'huddle'));
-    act(() => { latest().onerror?.({ error: 'not-allowed' }); latest().onend?.(); vi.advanceTimersByTime(10000); });
-    expect(FakeRecognition.instances).toHaveLength(1);
+    act(() => latest().callbacks.onError('Speech model failed to load'));
     expect(result.current.error).toBe(true);
     expect(result.current.listening).toBe(false);
+    expect(fake.sessions).toHaveLength(1);
     act(() => result.current.retry());
-    expect(FakeRecognition.instances).toHaveLength(2);
-    expect(latest().start).toHaveBeenCalledTimes(1);
+    expect(fake.sessions).toHaveLength(2);
   });
 
   it('resets captions when switching to a different meeting', () => {
     const { audio } = fixture();
     const { result, rerender } = renderHook(({ id }) => useMeetingLiveTranscript(audio, id), { initialProps: { id: 'client-a-meeting' } });
-    act(() => latest().onresult?.({ resultIndex: 0, results: [{ isFinal: true, 0: { transcript: 'Private meeting A' } }] }));
+    act(() => latest().callbacks.onEvents([{ type: 'commit', words: [{ text: 'Private meeting A' }] }]));
     rerender({ id: 'client-b-meeting' });
     expect(result.current.lines).toEqual([]);
   });
 
   it('returns to my mic after shared participant audio disconnects', () => {
-    const { audio, mixed, participants, mic } = fixture();
+    const { audio, mixed, participants } = fixture();
     const input = { ...audio, stream: mixed.stream, participants: participants.stream };
     const { result } = renderHook(() => useMeetingLiveTranscript(input, 'weekly'));
     act(() => { participants.track.readyState = 'ended'; participants.track.dispatchEvent(new Event('ended')); });
     expect(result.current.participantsConnected).toBe(false);
-    expect(latest().start).toHaveBeenLastCalledWith(mic.track);
+    expect(latest().stream).toBe(audio.mic);
   });
 
-  it('bounds automatic recognition reconnect attempts', () => {
-    const { audio } = fixture();
-    const { result } = renderHook(() => useMeetingLiveTranscript(audio, 'huddle'));
-    for (let i = 0; i < 4; i++) act(() => { latest().onend?.(); vi.advanceTimersByTime(750); });
-    expect(latest().start).toHaveBeenCalledTimes(4);
-    expect(result.current.error).toBe(true);
-    expect(result.current.listening).toBe(false);
-  });
-
-  it('fails visibly if the browser speech service never connects', () => {
-    const { audio } = fixture();
-    const { result } = renderHook(() => useMeetingLiveTranscript(audio, 'huddle'));
-    act(() => vi.advanceTimersByTime(10000));
-    expect(result.current.error).toBe(true);
-    expect(result.current.listening).toBe(false);
-    expect(latest().abort).toHaveBeenCalledTimes(1);
+  it('keeps tinyasr word joining and punctuation intact', () => {
+    expect(joinTinyasrWords([{ text: 'Hello' }, { text: ',', join: true }, { text: 'world' }, { text: '.', join: true }])).toBe('Hello, world.');
   });
 });
 
