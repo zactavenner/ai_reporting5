@@ -12236,6 +12236,71 @@ export type Database = {
         }
         Relationships: []
       }
+      creative_desk_release_keys: {
+        Row: {
+          code_hash: string
+          digest: string
+          expires_at: string
+          proposal_id: string
+          registered_at: string
+          reviewer_id: string
+        }
+        ComputedFields: never
+        Insert: {
+          code_hash: string
+          digest: string
+          expires_at: string
+          proposal_id: string
+          registered_at?: string
+          reviewer_id: string
+        }
+        Update: {
+          code_hash?: string
+          digest?: string
+          expires_at?: string
+          proposal_id?: string
+          registered_at?: string
+          reviewer_id?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "creative_desk_release_keys_proposal_id_fkey"
+            columns: ["proposal_id"]
+            isOneToOne: true
+            referencedRelation: "creative_desk_proposals"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "creative_desk_release_keys_reviewer_id_fkey"
+            columns: ["reviewer_id"]
+            isOneToOne: false
+            referencedRelation: "creative_desk_reviewers"
+            referencedColumns: ["member_id"]
+          },
+        ]
+      }
+      creative_desk_reviewers: {
+        Row: {
+          member_id: string
+          name: string
+          pinned_at: string
+          role: string
+        }
+        ComputedFields: never
+        Insert: {
+          member_id: string
+          name: string
+          pinned_at?: string
+          role: string
+        }
+        Update: {
+          member_id?: string
+          name?: string
+          pinned_at?: string
+          role?: string
+        }
+        Relationships: []
+      }
       creative_desk_snapshot: {
         Row: {
           accounts: NonNullable<Json>
@@ -30751,6 +30816,24 @@ export type Database = {
           isSetofReturn: true
         }
       }
+      creative_desk_decide: {
+        Args: {
+          p_code_hash: string
+          p_decision: string
+          p_digest: string
+          p_id: string
+          p_note: string
+          p_reviewer_id: string
+        }
+        Returns: string
+      }
+      creative_desk_eligible_reviewers: {
+        Args: Record<PropertyKey, never>
+        Returns: {
+          id: string
+          name: string
+        }[]
+      }
       creative_desk_enqueue_job: {
         Args: {
           p_actor: string
@@ -30768,6 +30851,16 @@ export type Database = {
       creative_desk_expire_jobs: {
         Args: Record<PropertyKey, never>
         Returns: undefined
+      }
+      creative_desk_register_release_key: {
+        Args: {
+          p_code_hash: string
+          p_digest: string
+          p_expires_at: string
+          p_id: string
+          p_reviewer_id: string
+        }
+        Returns: string
       }
       find_unenriched_leads: {
         Args: { p_client_id: string; p_limit?: number }

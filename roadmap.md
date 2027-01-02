@@ -6,6 +6,8 @@
 - [x] Work requests (queue for the workstation), media-plan acknowledgement, client/hold status for the workstation, clearer performance labels; function deployed, frontend not published.
 - [x] Owner confirmed paused clients stay blocked (all non-active clients are blocked).
 - [x] Signed lead form check for the workstation, Stories / Reels draft shape, release status labels; function deployed, frontend not published.
+- [x] Desk locked to the two pre-existing admins; one-time release codes for media plan approvals; function deployed, frontend not published.
+- [ ] Waiting on the workstation: first real release code registration.
 - [ ] Waiting on the workstation: first real claim and finish of a work request, and first real lead form check.
 - [ ] Waiting on the owner: publish before /creative-desk exists on reporting.highperformanceads.com.
 

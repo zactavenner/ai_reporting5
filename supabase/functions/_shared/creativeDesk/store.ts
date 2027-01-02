@@ -1,6 +1,8 @@
 // Database access for Creative Desk. Only creative_desk_* tables are written.
-// Read-only elsewhere: client status and ad account ids, and the synced lead form
-// receipt (status and sync time). No tokens, names, questions or raw payloads.
+// Read-only elsewhere: client status and ad account ids, the synced lead form
+// receipt (status and sync time), and, inside a database function, whether each
+// pinned reviewer's member name and role are unchanged. No tokens or raw payloads.
+// Release code hashes can be written through a function but never read.
 import type {
   DeskAccount, DeskDecision, DeskDraftFormat, DeskEvent, DeskJob, DeskJobKind, DeskSource, DeskStatus, DeskTopic,
 } from './contract.ts';
@@ -14,8 +16,20 @@ export interface ProposalContent {
 export interface ProposalRow extends Omit<ProposalContent, 'preview'> {
   preview?: string;
   status: DeskStatus; reviewer: string | null; reviewed_at: string | null; note: string | null;
-  hold_reason: string | null; submitted_at: string;
+  hold_reason: string | null; submitted_at: string; reviewer_id?: string | null;
 }
+
+export interface DeskReviewer { id: string; name: string }
+
+export interface ReleaseKey { id: string; digest: string; reviewer_id: string; code_hash: string; expires_at: string }
+
+export type ReleaseKeyResult =
+  | 'registered' | 'not_found' | 'digest_conflict' | 'not_pending' | 'not_media_plan' | 'reviewer_not_eligible'
+  | 'client_not_active' | 'expiry_invalid' | 'release_key_conflict';
+
+export type DecideResult =
+  | 'decided' | 'not_found' | 'digest_conflict' | 'already_decided' | 'reviewer_not_allowed' | 'on_hold'
+  | 'release_code_required' | 'release_unavailable' | 'release_code_expired' | 'release_code_wrong';
 
 export interface NewJob {
   kind: DeskJobKind; client_id: string | null; client: string | null; source_id: string | null;
@@ -45,8 +59,12 @@ export interface DeskStore {
   }>;
   events(id: string): Promise<DeskEvent[]>;
   clientStatuses(ids: string[]): Promise<Record<string, string | null>>;
-  /** Atomic: changes a row only while it is still pending with this digest (and unheld, for approval). */
-  decide(d: { id: string; digest: string; decision: DeskDecision; note: string | null; reviewer: string; reviewerId: string }): Promise<ProposalRow | null>;
+  /** Pinned reviewers whose member name and role are still exactly as pinned. */
+  eligibleReviewers(): Promise<DeskReviewer[]>;
+  /** Stores a verifier for one pending media plan version. Immutable once stored. */
+  registerReleaseKey(key: ReleaseKey): Promise<ReleaseKeyResult>;
+  /** Atomic: the only way a creative leaves pending. */
+  decide(d: { id: string; digest: string; decision: DeskDecision; note: string | null; reviewerId: string; codeHash: string | null }): Promise<DecideResult>;
   currentSnapshot(): Promise<{ accounts: DeskAccount[]; sources: DeskSource[] } | null>;
   expireJobs(): Promise<void>;
   /** Atomic dedup, cap and cooldown. */
@@ -115,7 +133,7 @@ export function createSupabaseStore(sb: any): DeskStore {
     },
 
     async getStatuses(ids) {
-      return check<any>(await sb.from(PROPOSALS).select('id,client_id,digest,status,reviewer,reviewed_at,note,hold_reason').in('id', ids)).data ?? [];
+      return check<any>(await sb.from(PROPOSALS).select('id,client_id,digest,status,reviewer,reviewer_id,reviewed_at,note,hold_reason').in('id', ids)).data ?? [];
     },
 
     async appendReceipt(id, stage, detail, hold) {
@@ -185,12 +203,20 @@ export function createSupabaseStore(sb: any): DeskStore {
       return Object.fromEntries((res.data ?? []).map((c: any) => [c.id, c.status]));
     },
 
-    async decide({ id, digest, decision, note, reviewer, reviewerId }) {
-      let q = sb.from(PROPOSALS).update({ status: decision, note, reviewer, reviewer_id: reviewerId })
-        .eq('id', id).eq('digest', digest).eq('status', 'pending');
-      if (decision === 'approved') q = q.is('hold_reason', null);
-      const res = check<any>(await q.select(COLUMNS));
-      return res.data?.[0] ?? null;
+    async eligibleReviewers() {
+      return check<any>(await sb.rpc('creative_desk_eligible_reviewers')).data ?? [];
+    },
+
+    async registerReleaseKey(k) {
+      return check<any>(await sb.rpc('creative_desk_register_release_key', {
+        p_id: k.id, p_digest: k.digest, p_reviewer_id: k.reviewer_id, p_code_hash: k.code_hash, p_expires_at: k.expires_at,
+      })).data;
+    },
+
+    async decide({ id, digest, decision, note, reviewerId, codeHash }) {
+      return check<any>(await sb.rpc('creative_desk_decide', {
+        p_id: id, p_digest: digest, p_decision: decision, p_note: note, p_reviewer_id: reviewerId, p_code_hash: codeHash,
+      })).data;
     },
 
     async formReceipt(clientId, pageId, formId) {

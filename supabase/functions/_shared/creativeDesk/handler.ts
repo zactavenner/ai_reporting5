@@ -1,13 +1,16 @@
 // Request handling for `creative-desk`. Two separate callers, two separate proofs:
 //   worker_*  the owner's workstation, Ed25519 signature over the raw body + one-time nonce
-//   admin_*   a dashboard admin/owner (authorizeOperator); service_role is not a reviewer
+//   admin_*   a dashboard session (authorizeOperator) that also matches a pinned
+//             reviewer's ID, name and role; service_role is never a reviewer
+// Approving anything not marked REVIEW ONLY also needs that reviewer's one-time
+// release code. Only its SHA-256 is stored, and nothing reads it back.
 // A signed workstation call can never record a decision. Work requests are a fixed
 // list of kinds the workstation pulls; nothing here touches ads, launches,
 // notifications or publishing. Payloads are never logged.
 import { base64UrlDecodeBytes } from '../dashboardTokenCore.ts';
 import { reportingMetaAccounts } from '../reportingIntegrity.ts';
 import {
-  DESK_STATUSES, DRAFT_FORMATS, JOB_KINDS, MAX_OUTSTANDING_JOBS, RESEARCH_TOPICS,
+  DESK_STATUSES, DRAFT_FORMATS, JOB_KINDS, MAX_OUTSTANDING_JOBS, RELEASE_CODE, RESEARCH_TOPICS,
   isAllowedSourceUrl, maskLocalLinks, needsSpendAck, type DeskStatus,
 } from './contract.ts';
 import type { DeskStore, ProposalContent, ProposalRow } from './store.ts';
@@ -22,14 +25,17 @@ export const MAX_SKEW_MS = 120_000;
 export const MAX_BODY_BYTES = 1_200_000;
 export const MAX_PREVIEW_CHARS = 700_000;
 export const FORM_MAX_AGE_MS = 6 * 3600_000;
+export const RELEASE_MAX_AGE_MS = 4 * 3600_000;
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SHA256 = /^[0-9a-f]{64}$/;
 const PREVIEW = /^data:image\/jpeg;base64,[A-Za-z0-9+/]+={0,2}$/;
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$/;
+const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|\+00:00)$/;
 
 const WORKER_ACTIONS = [
   'worker_snapshot', 'worker_submit', 'worker_status', 'worker_receipt', 'worker_claim', 'worker_finish', 'worker_form_check',
+  'worker_reviewers', 'worker_release_key',
 ];
 const ADMIN_ACTIONS = [
   'admin_overview', 'admin_list', 'admin_detail', 'admin_preview', 'admin_decide', 'admin_jobs', 'admin_enqueue',
@@ -84,7 +90,12 @@ export function makeSchemas(z: any) {
       id: uuid, digest, decision: z.enum(['approved', 'changes', 'rejected']),
       note: z.string().trim().max(2000).default(''),
       media_plan_ack: z.boolean().default(false),
+      release_code: z.string().max(200).optional(),
     }).refine((v: any) => v.decision === 'approved' || v.note.length > 0, { message: 'note_required', path: ['note'] }),
+    releaseKey: z.object({
+      id: uuid, digest, reviewer_id: uuid, code_hash: digest,
+      expires_at: z.string().regex(ISO_UTC).refine((v: string) => !Number.isNaN(Date.parse(v)), 'invalid_time'),
+    }),
     finish: z.object({ id: uuid, success: z.boolean(), detail: z.string().max(500), proposal_id: uuid.nullable() }),
     formCheck: z.object({ client_id: uuid, account_id: metaId, page_id: metaId, form_id: metaId }),
     enqueue: z.object({
@@ -115,6 +126,11 @@ export async function verifyDeskSignature(
   } catch {
     return false;
   }
+}
+
+export async function sha256Hex(value: string): Promise<string> {
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value)));
+  return Array.from(hash, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 /** Receipt stages that place or lift a workstation hold. */
@@ -283,7 +299,7 @@ export function createDeskHandler(deps: DeskDeps) {
       return ok({
         items: rows.map((r) => ({
           id: r.id, client_id: r.client_id, digest: r.digest, status: r.status,
-          reviewer: r.reviewer, reviewed_at: r.reviewed_at, note: r.note,
+          reviewer: r.reviewer, reviewer_id: r.reviewer_id ?? null, reviewed_at: r.reviewed_at, note: r.note,
           hold: holdReason(r.hold_reason, statuses[r.client_id]),
           client_active: isClientActive(statuses[r.client_id]),
         })),
@@ -295,6 +311,22 @@ export function createDeskHandler(deps: DeskDeps) {
       const parsed = schemas.formCheck.safeParse(body);
       if (!parsed.success) return invalid(parsed);
       return ok(await formCheck(parsed.data as Parameters<typeof formCheck>[0]));
+    }
+
+    // Still-eligible pinned reviewers, so the workstation can name a plan's reviewer.
+    if (action === 'worker_reviewers') return ok({ reviewers: await store.eligibleReviewers() });
+
+    // Registers a verifier only. It decides nothing and touches no ad.
+    if (action === 'worker_release_key') {
+      const parsed = schemas.releaseKey.safeParse(body);
+      if (!parsed.success) return invalid(parsed);
+      const k = parsed.data;
+      const life = Date.parse(k.expires_at) - now();
+      if (life <= 0 || life > RELEASE_MAX_AGE_MS) return fail('expiry_invalid', 400);
+      const result = await store.registerReleaseKey(k as Parameters<DeskStore['registerReleaseKey']>[0]);
+      if (result === 'registered') return ok();
+      const status = result === 'not_found' ? 404 : result === 'reviewer_not_eligible' ? 403 : result === 'expiry_invalid' ? 400 : 409;
+      return fail(result, status);
     }
 
     if (action === 'worker_claim') {
@@ -341,8 +373,11 @@ export function createDeskHandler(deps: DeskDeps) {
   async function admin(action: string, body: any, req: Request): Promise<Response> {
     const auth = await deps.authorize(req);
     if (auth.ok === false) return fail(auth.error, auth.status);
-    // A reviewer is a person: a real dashboard member or an allowlisted user.
-    if (auth.via === 'service_role' || !(auth.memberId || auth.userId)) return fail('operator_identity_required', 403);
+    // Only a reviewer pinned when the desk was locked down, signed in on the
+    // dashboard. Checked on every call, against the member's current name and role.
+    if (auth.via !== 'dashboard_admin' || !auth.memberId) return fail('reviewer_not_allowed', 403);
+    const reviewer = (await store.eligibleReviewers()).find((r) => r.id === auth.memberId && r.name === auth.memberName);
+    if (!reviewer) return fail('reviewer_not_allowed', 403);
     if (!ADMIN_ACTIONS.includes(action)) return fail('unknown_action', 400);
 
     if (action === 'admin_overview') {
@@ -382,8 +417,8 @@ export function createDeskHandler(deps: DeskDeps) {
       const out = await store.enqueueJob({
         kind: r.kind, client_id: r.client_id, client, source_id: r.source_id, source_title: sourceTitle,
         format: r.format, topic: r.topic,
-        actor: auth.memberName || `operator ${auth.userId}`,
-        actorId: auth.memberId || auth.userId!,
+        actor: reviewer.name,
+        actorId: reviewer.id,
       });
       if (out.result === 'queue_full' || out.result === 'cooldown') return fail(out.result, 429);
       return ok({ id: out.id, duplicate: out.result === 'duplicate' });
@@ -428,26 +463,27 @@ export function createDeskHandler(deps: DeskDeps) {
 
     const parsed = schemas.decide.safeParse(body);
     if (!parsed.success) return invalid(parsed);
-    const { id, digest, decision, note, media_plan_ack } = parsed.data;
+    const { id, digest, decision, note, media_plan_ack, release_code } = parsed.data;
     const current = await store.getProposal(id);
     if (!current) return fail('not_found', 404);
     if (current.digest !== digest) return fail('digest_conflict', 409);
     if (current.status !== 'pending') return fail('already_decided', 409);
+    let codeHash: string | null = null;
     if (decision === 'approved') {
-      if (needsSpendAck(current.scope) && !media_plan_ack) return fail('media_plan_ack_required', 409);
+      const spends = needsSpendAck(current.scope);
+      if (spends && !media_plan_ack) return fail('media_plan_ack_required', 409);
       const statuses = await store.clientStatuses([current.client_id]);
       if (holdReason(current.hold_reason, statuses[current.client_id])) return fail('on_hold', 409);
+      if (spends) {
+        if (!release_code) return fail('release_code_required', 409);
+        if (!RELEASE_CODE.test(release_code)) return fail('release_code_wrong', 409);
+        codeHash = await sha256Hex(release_code);
+      }
     }
-    const decided = await store.decide({
-      id, digest, decision, note: note || null,
-      reviewer: auth.memberName || `operator ${auth.userId}`,
-      reviewerId: auth.memberId || auth.userId!,
-    });
-    if (!decided) {
-      // Lost a race: someone else decided, or a hold arrived, after the read above.
-      const latest = await store.getProposal(id);
-      return fail(latest?.status === 'pending' ? 'on_hold' : 'already_decided', 409);
-    }
+    // The database repeats every check in the same transaction as the decision.
+    const result = await store.decide({ id, digest, decision, note: note || null, reviewerId: reviewer.id, codeHash });
+    if (result !== 'decided') return fail(result, result === 'reviewer_not_allowed' ? 403 : result === 'not_found' ? 404 : 409);
+    const decided = (await store.getProposal(id))!;
     return ok({
       id: decided.id, digest: decided.digest, status: decided.status,
       reviewer: decided.reviewer, reviewed_at: decided.reviewed_at, note: decided.note,

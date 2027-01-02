@@ -6,6 +6,7 @@ import { Check, ExternalLink, Link2, Loader2, PauseCircle, Pencil, ShieldAlert, 
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
+import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import {
   DESK_KEY, DESK_REFRESH_MS, LIFECYCLE_LABEL, STATUS_LABEL, DeskError, deskRetry, isAllowedSourceUrl, launchType,
@@ -26,6 +27,10 @@ const DECISION_ERRORS: Record<string, string> = {
   on_hold: 'This creative is on hold and cannot be approved.',
   digest_conflict: 'The version on screen no longer matches. Reopen it and review again.',
   media_plan_ack_required: 'Tick the spend acknowledgement to approve this version.',
+  release_code_required: 'Enter the private release code to approve this media plan.',
+  release_code_wrong: "That release code doesn't match. Check it and try again.",
+  release_code_expired: 'The release code has expired. Ask the owner to send a new plan version.',
+  release_unavailable: 'No release code is registered for you on this version.',
 };
 
 const LAUNCH = {
@@ -41,7 +46,7 @@ const LAUNCH = {
   },
   unstated: {
     title: 'Launch type not stated',
-    text: 'The workstation did not mark this as review only or as a media plan. Treat approval as if it could lead to spend.',
+    text: 'The workstation did not mark this as review only or as a media plan, so it cannot be approved. You can request changes or reject it.',
     tone: 'border-warning/60 bg-warning/10',
   },
 };
@@ -70,16 +75,23 @@ function DecisionPanel({ item, call, imageReady }: { item: DeskDetail; call: Des
   const [reviewed, setReviewed] = useState(false);
   const [spendAck, setSpendAck] = useState(false);
   const spends = needsSpendAck(item.scope);
+  const plan = launchType(item.scope) === 'media_plan';
+  // Held only in this panel until the final request; never saved or cached.
+  const [code, setCode] = useState('');
   const [note, setNote] = useState('');
   const decide = useMutation({
     mutationFn: (decision: DeskDecision) =>
       call('admin_decide', {
         id: item.id, digest: item.digest, decision, note: note.trim(),
         media_plan_ack: decision === 'approved' && spends && spendAck,
+        ...(decision === 'approved' && plan ? { release_code: code.trim() } : {}),
       }),
     onSuccess: (_, decision) => toast.success(decision === 'approved' ? 'Creative approved' : decision === 'changes' ? 'Changes requested' : 'Creative rejected'),
     onError: (error: DeskError) => toast.error(DECISION_ERRORS[error.message] ?? 'The decision was not saved. Try again.'),
-    onSettled: () => qc.invalidateQueries({ queryKey: [DESK_KEY] }),
+    onSettled: () => {
+      setCode('');
+      return qc.invalidateQueries({ queryKey: [DESK_KEY] });
+    },
   });
   const busy = decide.isPending;
   const noted = note.trim().length > 0;
@@ -92,7 +104,7 @@ function DecisionPanel({ item, call, imageReady }: { item: DeskDetail; call: Des
           I reviewed <strong>version {item.version}</strong> for {item.client}: the image, all text and the disclosure.
         </span>
       </label>
-      {spends && (
+      {plan && (
         <label className="mt-3 flex cursor-pointer items-start gap-3 rounded-xl border border-warning/60 bg-warning/10 p-3 text-sm">
           <Checkbox className="mt-0.5" checked={spendAck} disabled={!imageReady} onCheckedChange={(v) => setSpendAck(v === true)} />
           <span>
@@ -100,6 +112,19 @@ function DecisionPanel({ item, call, imageReady }: { item: DeskDetail; call: Des
             workstation's fresh checks succeed.
           </span>
         </label>
+      )}
+      {plan && (
+        <div className="mt-3">
+          <label htmlFor="release-code" className="text-sm font-medium">Private release code</label>
+          <Input
+            id="release-code" type="password" autoComplete="off" spellCheck={false} data-1p-ignore data-lpignore="true"
+            className="mt-1 h-11 bg-background font-mono" maxLength={60} value={code} disabled={!imageReady}
+            onChange={(e) => setCode(e.target.value)}
+          />
+          <p className="mt-1 text-xs text-muted-foreground">
+            The owner sees it on the Mac after verifying the plan and gives it to you privately. Only needed to approve.
+          </p>
+        </div>
       )}
       <Textarea
         className="mt-3 min-h-[72px] bg-background"
@@ -110,7 +135,7 @@ function DecisionPanel({ item, call, imageReady }: { item: DeskDetail; call: Des
         onChange={(e) => setNote(e.target.value)}
       />
       <div className="mt-3 flex flex-col gap-2 sm:flex-row">
-        <Button className="h-11 flex-1" disabled={busy || !reviewed || (spends && !spendAck) || !imageReady || !!item.hold} onClick={() => decide.mutate('approved')}>
+        <Button className="h-11 flex-1" disabled={busy || !reviewed || (spends && (!plan || !spendAck || !code.trim())) || !imageReady || !!item.hold} onClick={() => decide.mutate('approved')}>
           {busy ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Check className="mr-2 h-4 w-4" />}
           Approve this version
         </Button>

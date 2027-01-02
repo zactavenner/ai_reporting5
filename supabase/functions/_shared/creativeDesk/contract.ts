@@ -73,6 +73,9 @@ export function launchType(scope: string): LaunchType {
 /** Anything not clearly concept-only needs the reviewer to acknowledge possible spend. */
 export const needsSpendAck = (scope: string) => launchType(scope) !== 'concept';
 
+/** A release code is 32 random bytes as unpadded base64url. */
+export const RELEASE_CODE = /^[A-Za-z0-9_-]{43}$/;
+
 /** Display labels for workstation receipt stages. Labels only: a receipt never changes a decision. */
 export const LIFECYCLE_LABEL = {
   media_check: 'Media plan check',

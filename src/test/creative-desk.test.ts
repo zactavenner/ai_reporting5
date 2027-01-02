@@ -6,20 +6,23 @@
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import {
-  createDeskHandler, makeSchemas, WORKSTATION_PUBLIC_JWK,
+  createDeskHandler, makeSchemas, sha256Hex, WORKSTATION_PUBLIC_JWK,
 } from '../../supabase/functions/_shared/creativeDesk/handler';
 import {
   isAllowedSourceUrl, launchType, lifecycleStage, maskLocalLinks, LIFECYCLE_LABEL, type DeskJob,
 } from '../../supabase/functions/_shared/creativeDesk/contract';
-import type { DeskStore, FormReceipt, ProposalRow } from '../../supabase/functions/_shared/creativeDesk/store';
+import type { DeskStore, FormReceipt, ProposalRow, ReleaseKey } from '../../supabase/functions/_shared/creativeDesk/store';
 import { base64UrlEncodeBytes } from '../../supabase/functions/_shared/dashboardTokenCore';
 
 vi.mock('../../supabase/functions/_shared/dashboardToken.ts', () => ({
   readDashboardToken: (req: Request) => req.headers.get('x-dashboard-token'),
   verifyDashboardToken: async (token: string) =>
     ({
-      'synthetic-admin': { id: 'm-admin', name: 'Synthetic Admin', role: 'admin' },
-      'synthetic-member': { id: 'm-member', name: 'Synthetic Member', role: 'member' },
+      'synthetic-admin': { id: '77777777-7777-4777-8777-000000000001', name: 'Synthetic Admin', role: 'admin' },
+      'synthetic-second': { id: '77777777-7777-4777-8777-000000000002', name: 'Synthetic Second', role: 'owner' },
+      'synthetic-renamed': { id: '77777777-7777-4777-8777-000000000001', name: 'Synthetic Impostor', role: 'admin' },
+      'synthetic-later': { id: '77777777-7777-4777-8777-000000000009', name: 'Synthetic Later Admin', role: 'admin' },
+      'synthetic-member': { id: '77777777-7777-4777-8777-000000000008', name: 'Synthetic Member', role: 'member' },
     })[token] ?? null,
 }));
 
@@ -30,6 +33,10 @@ const SERVICE_KEY = 'synthetic-service-role';
 const NOW = Date.UTC(2027, 0, 1, 12);
 const CLIENT = '11111111-1111-4111-8111-111111111111';
 const DIGEST = 'a'.repeat(64);
+const OWNER = '77777777-7777-4777-8777-000000000001';
+const SECOND = '77777777-7777-4777-8777-000000000002';
+const LATER = '77777777-7777-4777-8777-000000000009';
+const CODE = 'Synthetic-release-code_0123456789-abcdefghi'; // 43 characters
 
 let keys: CryptoKeyPair;
 let publicJwk: any;
@@ -64,7 +71,25 @@ function setup(opts: { clientStatus?: string | null; jwk?: any } = {}) {
   const events: Array<{ kind: 'receipt'; stage: string; detail: string; actor: string; created_at: string }> = [];
   const nonces = new Set<string>();
   const effects: string[] = [];
+  // Stand-ins for the database functions. Their real rules (unchanged name and role,
+  // immutability, privileges) are checked against the migration itself, not here.
+  const roster = [{ id: OWNER, name: 'Synthetic Admin' }, { id: SECOND, name: 'Synthetic Second' }];
+  const keyring = new Map<string, ReleaseKey>();
   const store: DeskStore = {
+    eligibleReviewers: async () => roster,
+    registerReleaseKey: async (k) => {
+      const p = proposals.get(k.id);
+      if (!p) return 'not_found';
+      if (p.digest !== k.digest) return 'digest_conflict';
+      if (p.status !== 'pending') return 'not_pending';
+      if (launchType(p.scope) !== 'media_plan') return 'not_media_plan';
+      if (!roster.some((r) => r.id === k.reviewer_id)) return 'reviewer_not_eligible';
+      if (client.status !== 'active') return 'client_not_active';
+      const held = keyring.get(k.id);
+      if (held) return JSON.stringify(held) === JSON.stringify(k) ? 'registered' : 'release_key_conflict';
+      keyring.set(k.id, { ...k });
+      return 'registered';
+    },
     formReceipt: async (clientId, pageId, formId) => ({
       forms: lead.forms.filter((f) => f.client_id === clientId && f.page_id === pageId && f.form_id === formId).slice(0, 2),
       client: client.status === null ? null : { status: client.status, meta_ad_account_id: lead.primary, meta_ad_account_ids: lead.extras },
@@ -89,9 +114,22 @@ function setup(opts: { clientStatus?: string | null; jwk?: any } = {}) {
     clientStatuses: async (ids) => (client.status === null ? {} : Object.fromEntries(ids.map((id) => [id, client.status]))),
     decide: async (d) => {
       const p = proposals.get(d.id);
-      if (!p || p.status !== 'pending' || p.digest !== d.digest || (d.decision === 'approved' && p.hold_reason)) return null;
-      Object.assign(p, { status: d.decision, reviewer: d.reviewer, note: d.note, reviewed_at: new Date(NOW).toISOString() });
-      return { ...p };
+      if (!p) return 'not_found';
+      if (p.digest !== d.digest) return 'digest_conflict';
+      if (p.status !== 'pending') return 'already_decided';
+      if (d.decision === 'approved') {
+        if (p.hold_reason) return 'on_hold';
+        if (!p.scope.startsWith('REVIEW ONLY')) {
+          const k = keyring.get(d.id);
+          if (!d.codeHash) return 'release_code_required';
+          if (!k || k.reviewer_id !== d.reviewerId) return 'release_unavailable';
+          if (Date.parse(k.expires_at) <= NOW) return 'release_code_expired';
+          if (k.code_hash !== d.codeHash) return 'release_code_wrong';
+        }
+      }
+      const name = roster.find((r) => r.id === d.reviewerId)!.name;
+      Object.assign(p, { status: d.decision, reviewer: name, reviewer_id: d.reviewerId, note: d.note, reviewed_at: new Date(NOW).toISOString() });
+      return 'decided';
     },
     currentSnapshot: async () => SNAPSHOT,
     expireJobs: async () => {},
@@ -154,7 +192,7 @@ function setup(opts: { clientStatus?: string | null; jwk?: any } = {}) {
   };
   const admin = (payload: object, headers: Record<string, string> = { 'x-dashboard-token': 'synthetic-admin' }) =>
     send(JSON.stringify(payload), headers);
-  return { send, sign, worker, workerBody, admin, proposals, effects, nonces, jobs, client, lead, events };
+  return { send, sign, worker, workerBody, admin, proposals, effects, nonces, jobs, client, lead, events, roster, keyring, store };
 }
 
 const item = (over: object = {}) => ({
@@ -223,10 +261,18 @@ describe('reviewer roles', () => {
     ['a non-admin member', { 'x-dashboard-token': 'synthetic-member' }, 403],
     ['the service role', { Authorization: `Bearer ${SERVICE_KEY}` }, 403],
     ['a signed-in user who is not allowlisted', { Authorization: 'Bearer jwt:u-other' }, 403],
+    ['an allowlisted account without a dashboard sign-in', { Authorization: 'Bearer jwt:u-allowed' }, 403],
+    ['an admin added after the reviewers were pinned', { 'x-dashboard-token': 'synthetic-later' }, 403],
+    ['a pinned reviewer whose name changed', { 'x-dashboard-token': 'synthetic-renamed' }, 403],
   ])('rejects %s', async (_name, headers, status) => {
     const desk = setup();
     await desk.worker(submit());
-    for (const call of [{ action: 'admin_list' }, { action: 'admin_preview', id: item().id, digest: DIGEST }, approve]) {
+    const everyAdminCall = [
+      { action: 'admin_overview' }, { action: 'admin_list' }, { action: 'admin_detail', id: item().id },
+      { action: 'admin_preview', id: item().id, digest: DIGEST }, approve, { action: 'admin_jobs' },
+      { action: 'admin_enqueue', kind: 'cycle' },
+    ];
+    for (const call of everyAdminCall) {
       const res = await desk.admin(call, headers as Record<string, string>);
       expect(res.status).toBe(status);
       expect(res.body.ok).toBe(false);
@@ -234,9 +280,123 @@ describe('reviewer roles', () => {
     expect(desk.proposals.get(item().id)!.status).toBe('pending');
   });
 
-  it('accepts an allowlisted user', async () => {
-    const res = await setup().admin({ action: 'admin_list' }, { Authorization: 'Bearer jwt:u-allowed' });
-    expect(res.status).toBe(200);
+  it('lets both pinned reviewers review a concept with no release code', async () => {
+    for (const token of ['synthetic-admin', 'synthetic-second']) {
+      const desk = setup();
+      await desk.worker(submit());
+      expect((await desk.admin(approve, { 'x-dashboard-token': token })).body.status).toBe('approved');
+    }
+  });
+
+  it('gives nothing when the reviewer check itself fails', async () => {
+    const desk = setup();
+    await desk.worker(submit());
+    desk.store.eligibleReviewers = async () => { throw new Error('unavailable'); };
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    for (const call of [{ action: 'admin_detail', id: item().id }, approve]) {
+      expect(await desk.admin(call)).toEqual({ status: 500, body: { ok: false, error: 'internal_error' } });
+    }
+    log.mockRestore();
+    expect(desk.proposals.get(item().id)!.status).toBe('pending');
+  });
+});
+
+describe('release codes', () => {
+  const plan = { scope: 'MEDIA PLAN - synthetic' };
+  const release = { ...approve, media_plan_ack: true, release_code: CODE };
+  const register = async (desk: ReturnType<typeof setup>, over: object = {}) =>
+    desk.worker({
+      action: 'worker_release_key', id: item().id, digest: DIGEST, reviewer_id: OWNER, code_hash: await sha256Hex(CODE),
+      expires_at: new Date(NOW + 3600_000).toISOString(), ...over,
+    });
+  const ready = async () => {
+    const desk = setup();
+    await desk.worker(submit(plan));
+    await register(desk);
+    return desk;
+  };
+
+  it('approves a media plan only with the intended reviewer\'s exact code', async () => {
+    const desk = await ready();
+    const cases: Array<[object, string, string]> = [
+      [{ release_code: undefined }, 'synthetic-admin', 'release_code_required'],
+      [{ release_code: 'x'.repeat(43) }, 'synthetic-admin', 'release_code_wrong'],
+      [{ release_code: 'short' }, 'synthetic-admin', 'release_code_wrong'],
+      [{}, 'synthetic-second', 'release_unavailable'],
+      [{ digest: 'b'.repeat(64) }, 'synthetic-admin', 'digest_conflict'],
+    ];
+    for (const [over, token, error] of cases) {
+      const res = await desk.admin({ ...release, ...over }, { 'x-dashboard-token': token });
+      expect(res, error).toEqual({ status: 409, body: { ok: false, error } });
+    }
+    expect(desk.proposals.get(item().id)!.status).toBe('pending');
+    expect((await desk.admin(release)).body).toMatchObject({ status: 'approved', reviewer: 'Synthetic Admin' });
+    expect((await desk.admin(release)).body.error).toBe('already_decided');
+    expect((await desk.worker({ action: 'worker_status', ids: [item().id] })).body.items[0].reviewer_id).toBe(OWNER);
+  });
+
+  it('keeps holds in force even with the right code', async () => {
+    const desk = await ready();
+    await desk.worker({ action: 'worker_receipt', id: item().id, digest: DIGEST, stage: 'hold', detail: 'wait' });
+    expect((await desk.admin(release)).body.error).toBe('on_hold');
+  });
+
+  it.each(['changes', 'rejected'])('needs no code for %s', async (decision) => {
+    const desk = await ready();
+    expect((await desk.admin({ ...approve, decision, note: 'No' })).body.status).toBe(decision);
+  });
+
+  it.each([
+    ['already past', -1000],
+    ['more than 4 hours away', 4 * 3600_000 + 1000],
+  ])('refuses a code that expires %s', async (_name, offset) => {
+    const desk = setup();
+    await desk.worker(submit(plan));
+    expect((await register(desk, { expires_at: new Date(NOW + offset).toISOString() })).body.error).toBe('expiry_invalid');
+    expect(desk.keyring.size).toBe(0);
+  });
+
+  it('registers once for a pending media plan and pinned reviewer, and decides nothing', async () => {
+    const desk = setup();
+    await desk.worker(submit(plan));
+    expect((await register(desk, { reviewer_id: LATER })).status).toBe(403);
+    expect((await register(desk, { digest: 'b'.repeat(64) })).status).toBe(409);
+    expect((await register(desk)).body).toEqual({ ok: true });
+    expect((await register(desk)).body).toEqual({ ok: true });
+    expect((await register(desk, { code_hash: 'c'.repeat(64) })).body.error).toBe('release_key_conflict');
+    expect(desk.proposals.get(item().id)!.status).toBe('pending');
+  });
+
+  it('registers and lists reviewers only for the signed workstation', async () => {
+    const desk = setup();
+    await desk.worker(submit(plan));
+    for (const call of [{ action: 'worker_reviewers' }, { action: 'worker_release_key' }]) {
+      const res = await desk.send(desk.workerBody(call), { 'x-dashboard-token': 'synthetic-admin' });
+      expect(res).toEqual({ status: 401, body: { ok: false, error: 'invalid_signature' } });
+    }
+    expect((await desk.worker({ action: 'worker_reviewers' })).body).toEqual({ ok: true, reviewers: desk.roster });
+  });
+
+  it('never returns or logs the code or its hash, and hands the database only the hash', async () => {
+    const logs = (['log', 'warn', 'error', 'info'] as const).map((level) => vi.spyOn(console, level));
+    const desk = await ready();
+    const decide = vi.spyOn(desk.store, 'decide');
+    const replies = [
+      await desk.admin({ ...release, release_code: 'y'.repeat(43) }),
+      await desk.admin({ ...release, release_code: CODE, decision: 'nonsense' }),
+      await desk.admin(release),
+      await desk.admin({ action: 'admin_detail', id: item().id }),
+      await desk.admin({ action: 'admin_list' }),
+      await desk.admin({ action: 'admin_overview' }),
+      await desk.worker({ action: 'worker_status', ids: [item().id] }),
+    ];
+    const said = JSON.stringify([replies, logs.map((l) => l.mock.calls)]);
+    logs.forEach((l) => l.mockRestore());
+    expect(said).not.toContain(CODE);
+    expect(said).not.toContain(await sha256Hex(CODE));
+    expect(said).not.toContain(SECOND);
+    expect(JSON.stringify(decide.mock.calls)).not.toContain(CODE);
+    expect(decide.mock.calls.at(-1)![0].codeHash).toBe(await sha256Hex(CODE));
   });
 });
 
@@ -325,12 +485,12 @@ describe('client and hold status given to the workstation', () => {
 });
 
 describe('media plan approvals', () => {
-  it.each(['MEDIA PLAN - synthetic', 'Anything else'])('needs the spend acknowledgement for "%s"', async (scope) => {
+  it.each(['MEDIA PLAN - synthetic', 'Anything else'])('needs the spend acknowledgement and a code for "%s"', async (scope) => {
     const desk = setup();
     await desk.worker(submit({ scope }));
     expect((await desk.admin(approve)).body.error).toBe('media_plan_ack_required');
+    expect((await desk.admin({ ...approve, media_plan_ack: true })).body.error).toBe('release_code_required');
     expect(desk.proposals.get(item().id)!.status).toBe('pending');
-    expect((await desk.admin({ ...approve, media_plan_ack: true })).body.status).toBe('approved');
   });
 
   it('labels the launch type and separates Meta acceptance from delivery', () => {

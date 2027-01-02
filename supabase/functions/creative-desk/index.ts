@@ -1,6 +1,6 @@
 // Creative Desk: private review inbox fed by the owner's workstation.
 // verify_jwt = false because the workstation has no JWT. Authorization is done in
-// the handler: Ed25519 for worker_*, dashboard admin/owner for admin_*.
+// the handler: Ed25519 for worker_*, a pinned dashboard reviewer for admin_*.
 import { createClient } from 'npm:@supabase/supabase-js@2';
 import { corsHeaders as sdkCorsHeaders } from 'npm:@supabase/supabase-js@2/cors';
 import { z } from 'npm:zod@4.4.3';

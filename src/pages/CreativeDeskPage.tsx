@@ -267,7 +267,7 @@ export default function CreativeDeskPage() {
     <div className="flex min-h-screen items-center justify-center bg-background p-4">
       <div className="max-w-sm rounded-2xl border border-border bg-card p-6 text-center">
         <Lock className="mx-auto h-6 w-6 text-muted-foreground" />
-        <h1 className="mt-3 text-lg font-semibold">{denied.status === 403 ? 'Agency admins only' : 'Please sign in again'}</h1>
+        <h1 className="mt-3 text-lg font-semibold">{denied.status === 403 ? 'Approved reviewers only' : 'Please sign in again'}</h1>
         <p className="mt-1 text-sm text-muted-foreground">
           {denied.status === 403 ? 'Your account cannot open Creative Desk.' : 'Your dashboard session is no longer valid.'}
         </p>

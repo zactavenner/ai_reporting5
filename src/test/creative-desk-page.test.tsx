@@ -112,7 +112,7 @@ describe('Creative Desk page', () => {
 });
 
 describe('Creative Desk approvals and requests', () => {
-  it('needs a second, separate tick before a media plan version can be approved', async () => {
+  it('needs a second tick and the private release code before a media plan can be approved', async () => {
     server.scope = 'MEDIA PLAN synthetic';
     open();
     fireEvent.load(await screen.findByRole('img', { name: /creative preview/i }));
@@ -120,10 +120,39 @@ describe('Creative Desk approvals and requests', () => {
     fireEvent.click(reviewed);
     expect(approveButton().disabled).toBe(true);
     fireEvent.click(spend);
+    expect(approveButton().disabled).toBe(true);
+    const field = screen.getByLabelText('Private release code') as HTMLInputElement;
+    expect([field.type, field.autocomplete]).toEqual(['password', 'off']);
+    const code = 'z'.repeat(43);
+    fireEvent.change(field, { target: { value: code } });
     expect(approveButton().disabled).toBe(false);
+    expect(server.sent.some((b) => JSON.stringify(b).includes(code))).toBe(false);
     fireEvent.click(approveButton());
     await vi.waitFor(() =>
-      expect(server.sent.find((b) => b.action === 'admin_decide')).toMatchObject({ decision: 'approved', media_plan_ack: true }));
+      expect(server.sent.find((b) => b.action === 'admin_decide'))
+        .toMatchObject({ decision: 'approved', media_plan_ack: true, release_code: code }));
+    expect(server.sent.filter((b) => JSON.stringify(b).includes(code))).toHaveLength(1);
+    await vi.waitFor(() => expect(field.value).toBe(''));
+    expect(JSON.stringify({ ...localStorage, ...sessionStorage })).not.toContain(code);
+  });
+
+  it('asks for no code on a review-only concept', async () => {
+    open();
+    fireEvent.load(await screen.findByRole('img', { name: /creative preview/i }));
+    expect(screen.queryByLabelText('Private release code')).toBeNull();
+    fireEvent.click(screen.getByRole('checkbox'));
+    fireEvent.click(approveButton());
+    await vi.waitFor(() => expect(server.sent.find((b) => b.action === 'admin_decide')).toBeTruthy());
+    expect(server.sent.find((b) => b.action === 'admin_decide')).not.toHaveProperty('release_code');
+  });
+
+  it('cannot approve a version that is neither review only nor a media plan', async () => {
+    server.scope = 'Something else';
+    open();
+    fireEvent.load(await screen.findByRole('img', { name: /creative preview/i }));
+    fireEvent.click(screen.getByRole('checkbox'));
+    expect(approveButton().disabled).toBe(true);
+    expect(screen.queryByLabelText('Private release code')).toBeNull();
   });
 
   it('sends only the chosen request, and drops requests when the session is refused', async () => {
