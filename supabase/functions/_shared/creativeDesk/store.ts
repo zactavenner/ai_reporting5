@@ -1,5 +1,6 @@
-// Database access for Creative Desk. Only creative_desk_* tables are written;
-// `clients` is read (id, status) so a client that is not active cannot be approved.
+// Database access for Creative Desk. Only creative_desk_* tables are written.
+// Read-only elsewhere: client status and ad account ids, and the synced lead form
+// receipt (status and sync time). No tokens, names, questions or raw payloads.
 import type {
   DeskAccount, DeskDecision, DeskDraftFormat, DeskEvent, DeskJob, DeskJobKind, DeskSource, DeskStatus, DeskTopic,
 } from './contract.ts';
@@ -21,7 +22,15 @@ export interface NewJob {
   source_title: string | null; format: DeskDraftFormat | null; topic: DeskTopic | null; actor: string; actorId: string;
 }
 
+export interface FormReceipt {
+  /** Up to two rows, so an ambiguous match is visible. */
+  forms: Array<{ status: string | null; last_synced_at: string | null }>;
+  client: { status: string | null; meta_ad_account_id: string | null; meta_ad_account_ids: string[] | null } | null;
+  roster: Array<{ client_id: string; provider: string; provider_account_id: string; status: string; rollup_enabled: boolean }>;
+}
+
 export interface DeskStore {
+  formReceipt(clientId: string, pageId: string, formId: string): Promise<FormReceipt>;
   useNonce(nonce: string, action: string): Promise<boolean>;
   heartbeat(action: string): Promise<void>;
   saveSnapshot(s: { as_of: string; accounts: DeskAccount[]; sources: DeskSource[] }): Promise<{ applied: boolean; as_of: string }>;
@@ -182,6 +191,21 @@ export function createSupabaseStore(sb: any): DeskStore {
       if (decision === 'approved') q = q.is('hold_reason', null);
       const res = check<any>(await q.select(COLUMNS));
       return res.data?.[0] ?? null;
+    },
+
+    async formReceipt(clientId, pageId, formId) {
+      const [forms, client, roster] = await Promise.all([
+        sb.from('meta_lead_forms').select('status,last_synced_at')
+          .eq('client_id', clientId).eq('meta_page_id', pageId).eq('meta_form_id', formId).limit(2),
+        sb.from('clients').select('status,meta_ad_account_id,meta_ad_account_ids').eq('id', clientId).maybeSingle(),
+        sb.from('client_ad_accounts').select('client_id,provider,provider_account_id,status,rollup_enabled')
+          .eq('client_id', clientId).eq('provider', 'meta').order('id').limit(500),
+      ]);
+      return {
+        forms: check<any>(forms).data ?? [],
+        client: check<any>(client).data ?? null,
+        roster: check<any>(roster).data ?? [],
+      };
     },
 
     async currentSnapshot() {

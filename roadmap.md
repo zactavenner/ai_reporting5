@@ -5,7 +5,9 @@
 - [x] First real performance report and creative submission received (Jan 2).
 - [x] Work requests (queue for the workstation), media-plan acknowledgement, client/hold status for the workstation, clearer performance labels; function deployed, frontend not published.
 - [x] Owner confirmed paused clients stay blocked (all non-active clients are blocked).
-- [ ] Waiting on the workstation: first real claim and finish of a work request.
+- [x] Signed lead form check for the workstation, Stories / Reels draft shape, release status labels; function deployed, frontend not published.
+- [ ] Waiting on the workstation: first real claim and finish of a work request, and first real lead form check.
+- [ ] Waiting on the owner: publish before /creative-desk exists on reporting.highperformanceads.com.
 
 # Composio for Meta reporting (Dec 28)
 - [x] Composio-first reading for daily spend, health, backfill, audit and dashboard ad syncs; saved access as per-account fallback; tests (118 passing).

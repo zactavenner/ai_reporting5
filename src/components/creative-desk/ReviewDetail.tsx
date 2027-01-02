@@ -8,8 +8,8 @@ import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Textarea } from '@/components/ui/textarea';
 import {
-  DESK_KEY, DESK_REFRESH_MS, STATUS_LABEL, DeskError, deskRetry, isAllowedSourceUrl, launchType, needsSpendAck,
-  receiptMilestone, type DeskCall, type DeskDecision, type DeskDetail, type DeskEvent, type DeskStatus,
+  DESK_KEY, DESK_REFRESH_MS, LIFECYCLE_LABEL, STATUS_LABEL, DeskError, deskRetry, isAllowedSourceUrl, launchType,
+  lifecycleStage, needsSpendAck, type DeskCall, type DeskDecision, type DeskDetail, type DeskEvent, type DeskStatus,
 } from '@/lib/creativeDesk';
 
 export const statusTone: Record<DeskStatus, string> = {
@@ -49,9 +49,8 @@ const LAUNCH = {
 function eventTitle(e: DeskEvent) {
   if (e.kind === 'submitted') return 'Submitted for review';
   if (e.kind === 'decision') return e.stage === 'changes' ? 'Changes requested' : STATUS_LABEL[e.stage as DeskStatus] ?? e.stage;
-  const milestone = receiptMilestone(e.stage);
-  if (milestone === 'accepted') return 'Accepted by Meta — not proof of delivery';
-  if (milestone === 'delivering') return 'Delivery reported';
+  const stage = lifecycleStage(e.stage);
+  if (stage) return LIFECYCLE_LABEL[stage];
   return `Workstation update: ${e.stage}`;
 }
 
@@ -162,10 +161,15 @@ export function ReviewDetail({ id, call }: { id: string; call: DeskCall }) {
   const image = preview.data?.preview;
   const version = `${item.id}:${item.digest}`;
   const launch = LAUNCH[launchType(item.scope)];
-  // Events are newest first; the latest report of each milestone is shown.
-  const reported = (m: 'accepted' | 'delivering') => events.find((e) => e.kind === 'receipt' && receiptMilestone(e.stage) === m);
-  const accepted = reported('accepted');
-  const delivering = reported('delivering');
+  // Events are newest first. A release summary appears only once something was released;
+  // a media check alone is not a release.
+  const receipts = events.flatMap((e) => {
+    const stage = e.kind === 'receipt' ? lifecycleStage(e.stage) : null;
+    return stage && stage !== 'media_check' ? [{ stage, at: e.created_at }] : [];
+  });
+  const accepted = receipts.find((r) => r.stage === 'meta_accepted');
+  // Whichever is newer wins: a stop after delivery means it is no longer running.
+  const delivery = receipts.find((r) => r.stage === 'delivering' || r.stage === 'stopped');
 
   return (
     <article className="space-y-4" aria-label={`Proposal for ${item.client}`}>
@@ -247,20 +251,33 @@ export function ReviewDetail({ id, call }: { id: string; call: DeskCall }) {
             {item.status === 'changes' ? 'Changes requested' : STATUS_LABEL[item.status]} by {item.reviewer} · {stamp(item.reviewed_at)}
           </p>
           {item.note && <p className="mt-1 whitespace-pre-wrap break-words text-muted-foreground">{item.note}</p>}
+          {item.status === 'approved' && (
+            <p className="mt-2 text-xs text-muted-foreground">
+              {launchType(item.scope) === 'concept'
+                ? 'Review only: this approval releases nothing.'
+                : 'Approval is not delivery. Delivery counts only when the workstation verifies it.'}
+            </p>
+          )}
         </section>
       )}
 
       <section aria-label="History" className="rounded-2xl border border-border bg-card p-4">
         <h3 className="text-sm font-semibold">History</h3>
-        {(item.status === 'approved' || accepted || delivering) && (
-          <dl className="mt-2 grid gap-2 text-xs sm:grid-cols-2">
+        {receipts.length > 0 && (
+          <dl aria-label="Release status" className="mt-2 grid gap-2 text-xs sm:grid-cols-3">
             <div className="rounded-xl border border-border p-2">
-              <dt className="text-muted-foreground">Accepted by Meta</dt>
-              <dd className="font-medium">{accepted ? stamp(accepted.created_at) : 'Not reported'}</dd>
+              <dt className="text-muted-foreground">Approval</dt>
+              <dd className="font-medium">{item.status === 'approved' ? stamp(item.reviewed_at) : 'Not approved'}</dd>
             </div>
             <div className="rounded-xl border border-border p-2">
-              <dt className="text-muted-foreground">Delivery (ad actually running)</dt>
-              <dd className="font-medium">{delivering ? stamp(delivering.created_at) : 'Not reported'}</dd>
+              <dt className="text-muted-foreground">Accepted by Meta</dt>
+              <dd className="font-medium">{accepted ? stamp(accepted.at) : 'Not reported'}</dd>
+            </div>
+            <div className="rounded-xl border border-border p-2">
+              <dt className="text-muted-foreground">Verified delivery</dt>
+              <dd className="font-medium">
+                {!delivery ? 'Not verified' : delivery.stage === 'stopped' ? `Stopped ${stamp(delivery.at)}` : stamp(delivery.at)}
+              </dd>
             </div>
           </dl>
         )}

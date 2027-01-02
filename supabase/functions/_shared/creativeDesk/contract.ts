@@ -43,7 +43,7 @@ export interface DeskDetail extends DeskSummary {
 export const JOB_KINDS = ['refresh', 'cycle', 'paid', 'organic', 'draft'] as const;
 export type DeskJobKind = (typeof JOB_KINDS)[number];
 export type DeskJobStatus = 'queued' | 'running' | 'completed' | 'failed';
-export const DRAFT_FORMATS = ['square', 'portrait'] as const;
+export const DRAFT_FORMATS = ['square', 'portrait', 'story'] as const;
 export type DeskDraftFormat = (typeof DRAFT_FORMATS)[number];
 /** The only public search queries that can be requested. The database holds the same list. */
 export const RESEARCH_TOPICS = [
@@ -73,12 +73,35 @@ export function launchType(scope: string): LaunchType {
 /** Anything not clearly concept-only needs the reviewer to acknowledge possible spend. */
 export const needsSpendAck = (scope: string) => launchType(scope) !== 'concept';
 
-/** Workstation receipt stages that mean Meta took the ad, or that it is actually delivering. */
-export function receiptMilestone(stage: string): 'accepted' | 'delivering' | null {
+/** Display labels for workstation receipt stages. Labels only: a receipt never changes a decision. */
+export const LIFECYCLE_LABEL = {
+  media_check: 'Media plan check',
+  staged_paused: 'Staged in Meta, paused — not running',
+  meta_accepted: 'Accepted by Meta — not proof of delivery',
+  delivering: 'Delivery verified by workstation',
+  learning: 'Learning phase',
+  outcome: 'Outcome update',
+  stopped: 'Stopped — not running',
+} as const;
+export type LifecycleStage = keyof typeof LIFECYCLE_LABEL;
+
+export function lifecycleStage(stage: string): LifecycleStage | null {
   const s = stage.trim().toLowerCase().replace(/[\s-]+/g, '_');
-  if (['meta_accepted', 'accepted'].includes(s)) return 'accepted';
-  if (['delivering', 'delivery_confirmed'].includes(s)) return 'delivering';
-  return null;
+  if (s === 'accepted') return 'meta_accepted';
+  if (s === 'delivery_confirmed') return 'delivering';
+  return Object.prototype.hasOwnProperty.call(LIFECYCLE_LABEL, s) ? (s as LifecycleStage) : null;
+}
+
+/** Removes links and file paths that only work on someone's own computer or network. */
+export function maskLocalLinks(value: string): string {
+  return value
+    .replace(/\bfile:\S+/gi, '[local link removed]')
+    .replace(
+      /\b(?:https?:\/\/)?(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\]|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2})(?::\d+)?(?:\/\S*)?(?![\w.])/gi,
+      '[local link removed]',
+    )
+    .replace(/\bhttps?:\/\/[^\s/]+\.local(?::\d+)?(?![\w.])\S*/gi, '[local link removed]')
+    .replace(/(^|[\s("'=:])(?:~\/|\/(?:Users|home|private|var|tmp|Volumes)\/|[A-Za-z]:\\)\S+/g, '$1[local path removed]');
 }
 
 export interface DeskEvent {

@@ -9,7 +9,7 @@ import { Button } from '@/components/ui/button';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import {
-  DESK_KEY, JOB_KINDS, JOB_LABEL, JOB_STATUS_LABEL, MAX_OUTSTANDING_JOBS, RESEARCH_TOPICS, DeskError,
+  DESK_KEY, DRAFT_FORMATS, JOB_KINDS, JOB_LABEL, JOB_STATUS_LABEL, MAX_OUTSTANDING_JOBS, RESEARCH_TOPICS, DeskError,
   isAllowedSourceUrl, type DeskAccount, type DeskCall, type DeskDraftFormat, type DeskJob, type DeskJobKind,
   type DeskJobStatus, type DeskSource,
 } from '@/lib/creativeDesk';
@@ -39,7 +39,11 @@ const tone: Record<DeskJobStatus, string> = {
   failed: 'border-destructive/30 bg-destructive/10 text-destructive',
 };
 
-const FORMAT_LABEL: Record<DeskDraftFormat, string> = { square: 'Square (1:1)', portrait: 'Feed portrait (4:5)' };
+const FORMAT_LABEL: Record<DeskDraftFormat, string> = {
+  square: 'Square (1:1)',
+  portrait: 'Feed portrait (4:5)',
+  story: 'Stories / Reels (1080 × 1920)',
+};
 
 const jobContext = (j: DeskJob) =>
   j.kind === 'draft'
@@ -148,8 +152,8 @@ export function Requests({
                 ))}
               </SelectContent>
             </Select>
-            <RadioGroup value={format} onValueChange={(v) => setFormat(v as DeskDraftFormat)} aria-label="Shape" className="grid-cols-2 gap-2">
-              {(['square', 'portrait'] as const).map((f) => (
+            <RadioGroup value={format} onValueChange={(v) => setFormat(v as DeskDraftFormat)} aria-label="Shape" className="gap-2">
+              {DRAFT_FORMATS.map((f) => (
                 <label key={f} className={`flex cursor-pointer items-center gap-2 rounded-xl border p-2.5 text-sm ${format === f ? 'border-primary bg-primary/5' : 'border-border'}`}>
                   <RadioGroupItem value={f} aria-label={FORMAT_LABEL[f]} /> {FORMAT_LABEL[f]}
                 </label>

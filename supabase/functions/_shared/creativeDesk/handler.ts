@@ -5,9 +5,10 @@
 // list of kinds the workstation pulls; nothing here touches ads, launches,
 // notifications or publishing. Payloads are never logged.
 import { base64UrlDecodeBytes } from '../dashboardTokenCore.ts';
+import { reportingMetaAccounts } from '../reportingIntegrity.ts';
 import {
   DESK_STATUSES, DRAFT_FORMATS, JOB_KINDS, MAX_OUTSTANDING_JOBS, RESEARCH_TOPICS,
-  isAllowedSourceUrl, needsSpendAck, type DeskStatus,
+  isAllowedSourceUrl, maskLocalLinks, needsSpendAck, type DeskStatus,
 } from './contract.ts';
 import type { DeskStore, ProposalContent, ProposalRow } from './store.ts';
 
@@ -20,13 +21,16 @@ export const WORKSTATION_PUBLIC_JWK = {
 export const MAX_SKEW_MS = 120_000;
 export const MAX_BODY_BYTES = 1_200_000;
 export const MAX_PREVIEW_CHARS = 700_000;
+export const FORM_MAX_AGE_MS = 6 * 3600_000;
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SHA256 = /^[0-9a-f]{64}$/;
 const PREVIEW = /^data:image\/jpeg;base64,[A-Za-z0-9+/]+={0,2}$/;
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$/;
 
-const WORKER_ACTIONS = ['worker_snapshot', 'worker_submit', 'worker_status', 'worker_receipt', 'worker_claim', 'worker_finish'];
+const WORKER_ACTIONS = [
+  'worker_snapshot', 'worker_submit', 'worker_status', 'worker_receipt', 'worker_claim', 'worker_finish', 'worker_form_check',
+];
 const ADMIN_ACTIONS = [
   'admin_overview', 'admin_list', 'admin_detail', 'admin_preview', 'admin_decide', 'admin_jobs', 'admin_enqueue',
 ];
@@ -38,6 +42,7 @@ export function makeSchemas(z: any) {
   const text = (max: number) => z.string().max(max);
   const required = (max: number) => z.string().min(1).max(max);
   const amount = z.number().finite().min(0).nullable();
+  const metaId = z.string().regex(/^\d{5,24}$/);
 
   const account = z.object({
     client_id: uuid, name: required(300), metric: text(100), window: text(200),
@@ -81,6 +86,7 @@ export function makeSchemas(z: any) {
       media_plan_ack: z.boolean().default(false),
     }).refine((v: any) => v.decision === 'approved' || v.note.length > 0, { message: 'note_required', path: ['note'] }),
     finish: z.object({ id: uuid, success: z.boolean(), detail: z.string().max(500), proposal_id: uuid.nullable() }),
+    formCheck: z.object({ client_id: uuid, account_id: metaId, page_id: metaId, form_id: metaId }),
     enqueue: z.object({
       action: z.string(),
       kind: z.enum(JOB_KINDS),
@@ -135,7 +141,7 @@ export function holdReason(holdText: string | null, clientStatus: string | null 
 
 /** The workstation's outcome text, stored without markup or links. */
 export function plainDetail(value: string): string {
-  return value
+  return maskLocalLinks(value)
     .replace(/[\u0000-\u001f\u007f]+/g, ' ')
     .replace(/<[^>]*>/g, ' ')
     .replace(/[<>]/g, ' ')
@@ -204,13 +210,35 @@ export function createDeskHandler(deps: DeskDeps) {
     return fail(`invalid_request: ${issue?.path?.join('.') || 'body'}`, 400);
   };
 
+  const shown = (value: string | null) => (value === null ? null : maskLocalLinks(value));
+
   const summary = (p: ProposalRow, clientStatus: string | null | undefined) => ({
     id: p.id, client_id: p.client_id, client: p.client, digest: p.digest, version: p.version,
     headline: p.headline, format: p.format, status: p.status, submitted_at: p.submitted_at,
     reviewer: p.reviewer, reviewed_at: p.reviewed_at,
     // A hold only matters while the creative can still be approved, or to warn about an approved one.
-    hold: p.status === 'pending' || p.status === 'approved' ? holdReason(p.hold_reason, clientStatus) : null,
+    hold: p.status === 'pending' || p.status === 'approved' ? shown(holdReason(p.hold_reason, clientStatus)) : null,
   });
+
+  // Confirms a lead form against Reporting's own synced receipt. The form's
+  // stored ad account is not used: a Page form is shared by a client's accounts.
+  // Anything that does not match the identity returns no data at all.
+  async function formCheck(q: { client_id: string; account_id: string; page_id: string; form_id: string }) {
+    const none = { matched: false, active: false, client_active: false, checked_at: null };
+    const { forms, client, roster } = await store.formReceipt(q.client_id, q.page_id, q.form_id);
+    if (forms.length !== 1 || !client) return none;
+    if (!reportingMetaAccounts({ ...client, id: q.client_id }, roster).includes(q.account_id)) return none;
+    const clientActive = isClientActive(client.status);
+    const synced = Date.parse(forms[0].last_synced_at ?? '');
+    const age = now() - synced;
+    const fresh = age >= 0 && age <= FORM_MAX_AGE_MS;
+    return {
+      matched: true,
+      active: clientActive && fresh && String(forms[0].status ?? '').toUpperCase() === 'ACTIVE',
+      client_active: clientActive,
+      checked_at: Number.isNaN(synced) ? null : new Date(synced).toISOString(),
+    };
+  }
 
   async function worker(action: string, body: any, raw: Uint8Array, req: Request): Promise<Response> {
     if (!(await verifyDeskSignature(raw, req.headers.get('x-desk-signature'), deps.publicJwk))) {
@@ -261,6 +289,12 @@ export function createDeskHandler(deps: DeskDeps) {
         })),
         jobs_pending: await store.hasQueuedJobs(),
       });
+    }
+
+    if (action === 'worker_form_check') {
+      const parsed = schemas.formCheck.safeParse(body);
+      if (!parsed.success) return invalid(parsed);
+      return ok(await formCheck(parsed.data as Parameters<typeof formCheck>[0]));
     }
 
     if (action === 'worker_claim') {
@@ -378,7 +412,8 @@ export function createDeskHandler(deps: DeskDeps) {
           primary: p.primary, cta: p.cta, disclosure: p.disclosure, rationale: p.rationale,
           source_url: p.source_url, scope: p.scope, note: p.note,
         },
-        events: await store.events(p.id),
+        // Workstation notes can mention its own files; those never reach the website.
+        events: (await store.events(p.id)).map((e) => ({ ...e, detail: maskLocalLinks(e.detail) })),
       });
     }
 

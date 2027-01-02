@@ -7,7 +7,9 @@ import { MemoryRouter } from 'react-router-dom';
 import CreativeDeskPage from '@/pages/CreativeDeskPage';
 
 const ID = '33333333-3333-4333-8333-333333333333';
-const server = vi.hoisted(() => ({ expired: false, scope: 'REVIEW ONLY concept', sent: [] as any[] }));
+const server = vi.hoisted(() => ({
+  expired: false, scope: 'REVIEW ONLY concept', sent: [] as any[], stages: [] as string[], watchlistOnly: false,
+}));
 
 vi.mock('@/integrations/supabase/client', () => {
   const item = {
@@ -38,7 +40,18 @@ vi.mock('@/integrations/supabase/client', () => {
           if (server.expired) {
             return { data: null, error: { message: 'non-2xx', context: new Response(JSON.stringify({ ok: false, error: 'Invalid or expired dashboard session' }), { status: 401 }) } };
           }
-          if (body.action === 'admin_detail') return { data: { item: { ...item, scope: server.scope }, events: [] }, error: null };
+          if (body.action === 'admin_detail') {
+            const events = server.stages.map((stage) => ({ kind: 'receipt', stage, detail: '', actor: 'workstation', created_at: '2027-01-01T11:00:00Z' }));
+            return { data: { item: { ...item, scope: server.scope }, events }, error: null };
+          }
+          if (server.watchlistOnly && body.action === 'admin_list') {
+            return { data: { items: [], total: 0, counts: { pending: 0, approved: 0, changes: 0, rejected: 0 }, clients: [] }, error: null };
+          }
+          if (server.watchlistOnly && body.action === 'admin_overview') {
+            const clientId = '11111111-1111-4111-8111-111111111111';
+            const account = { client_id: clientId, name: 'Watchlist Client', metric: 'm', window: 'w', spend: 1, leads: 1, cpl: 1, prior_cpl: 1, target: 1, signal: 's', reason: 'r', coverage: 'c' };
+            return { data: { snapshot: { as_of: '2027-01-01T10:00:00Z', accounts: [account], sources: [] }, last_contact_at: null, active_client_ids: [clientId] }, error: null };
+          }
           return { data: answers[body.action], error: null };
         },
       },
@@ -51,6 +64,8 @@ afterEach(() => {
   server.expired = false;
   server.scope = 'REVIEW ONLY concept';
   server.sent.length = 0;
+  server.stages = [];
+  server.watchlistOnly = false;
 });
 
 // jsdom has no ResizeObserver, which the radio buttons use.
@@ -123,5 +138,42 @@ describe('Creative Desk approvals and requests', () => {
     await screen.findByText('Please sign in again');
     expect(screen.queryByText('Synthetic private outcome')).toBeNull();
     await vi.waitFor(() => expect(client.getQueryCache().findAll({ queryKey: ['creative-desk'] })).toHaveLength(0));
+  });
+});
+
+describe('Creative Desk release status and drafts', () => {
+  it('shows no release lifecycle until something was actually released', async () => {
+    server.stages = ['media_check', 'concept'];
+    open();
+    await screen.findByText('Media plan check');
+    expect(screen.queryByText('Verified delivery')).toBeNull();
+  });
+
+  it('keeps approval, Meta acceptance and verified delivery apart', async () => {
+    server.stages = ['meta_accepted', 'staged_paused'];
+    open();
+    await screen.findByText('Verified delivery');
+    expect(screen.getByText('Not verified')).toBeTruthy();
+    expect(screen.getByText('Not approved')).toBeTruthy();
+    expect(screen.getByText('Staged in Meta, paused — not running')).toBeTruthy();
+  });
+
+  it('offers a Stories draft for a watchlist client when there are no proposals', async () => {
+    server.watchlistOnly = true;
+    // jsdom lacks these, which the dropdown uses to open.
+    Element.prototype.scrollIntoView ??= () => {};
+    Element.prototype.hasPointerCapture ??= () => false;
+    open('/creative-desk?tab=requests&ask=draft');
+    await screen.findByRole('radio', { name: 'Stories / Reels (1080 × 1920)' });
+    const picker = screen.getByRole('combobox', { name: 'Client' });
+    await vi.waitFor(() => {
+      fireEvent.keyDown(picker, { key: 'ArrowDown' });
+      fireEvent.click(screen.getByRole('option', { name: 'Watchlist Client' }));
+    });
+    fireEvent.click(screen.getByRole('radio', { name: 'Stories / Reels (1080 × 1920)' }));
+    fireEvent.click(screen.getByRole('button', { name: /add to queue/i }));
+    await vi.waitFor(() => expect(server.sent.find((b) => b.action === 'admin_enqueue')).toEqual({
+      action: 'admin_enqueue', kind: 'draft', client_id: '11111111-1111-4111-8111-111111111111', format: 'story', source_id: null,
+    }));
   });
 });

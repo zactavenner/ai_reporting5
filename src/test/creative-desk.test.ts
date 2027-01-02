@@ -9,9 +9,9 @@ import {
   createDeskHandler, makeSchemas, WORKSTATION_PUBLIC_JWK,
 } from '../../supabase/functions/_shared/creativeDesk/handler';
 import {
-  isAllowedSourceUrl, launchType, receiptMilestone, type DeskJob,
+  isAllowedSourceUrl, launchType, lifecycleStage, maskLocalLinks, LIFECYCLE_LABEL, type DeskJob,
 } from '../../supabase/functions/_shared/creativeDesk/contract';
-import type { DeskStore, ProposalRow } from '../../supabase/functions/_shared/creativeDesk/store';
+import type { DeskStore, FormReceipt, ProposalRow } from '../../supabase/functions/_shared/creativeDesk/store';
 import { base64UrlEncodeBytes } from '../../supabase/functions/_shared/dashboardTokenCore';
 
 vi.mock('../../supabase/functions/_shared/dashboardToken.ts', () => ({
@@ -40,6 +40,8 @@ beforeAll(async () => {
   publicJwk = await crypto.subtle.exportKey('jwk', keys.publicKey);
 });
 
+const PAGE_ID = '200001';
+const FORM_ID = '300001';
 const JOB_ID = (n: number) => `55555555-5555-4555-8555-${String(n).padStart(12, '0')}`;
 const SNAPSHOT = {
   accounts: [{ client_id: CLIENT, name: 'Synthetic Client', metric: 'Meta form actions', window: 'w', spend: 1, leads: 1, cpl: 1, prior_cpl: 1, target: 1, signal: 's', reason: 'r', coverage: 'c' }],
@@ -52,9 +54,22 @@ function setup(opts: { clientStatus?: string | null; jwk?: any } = {}) {
   const jobs: DeskJob[] = [];
   // null means the client is not in Reporting at all.
   const client = { status: opts.clientStatus === undefined ? 'active' : opts.clientStatus };
+  // Synthetic synced lead forms, keyed by identity, plus the client's ad account mapping.
+  const lead = {
+    forms: [{ client_id: CLIENT, page_id: PAGE_ID, form_id: FORM_ID, status: 'ACTIVE' as string | null, last_synced_at: new Date(NOW - 3600_000).toISOString() as string | null }],
+    primary: 'act_100001' as string | null,
+    extras: ['100002'] as string[],
+    roster: [] as FormReceipt['roster'],
+  };
+  const events: Array<{ kind: 'receipt'; stage: string; detail: string; actor: string; created_at: string }> = [];
   const nonces = new Set<string>();
   const effects: string[] = [];
   const store: DeskStore = {
+    formReceipt: async (clientId, pageId, formId) => ({
+      forms: lead.forms.filter((f) => f.client_id === clientId && f.page_id === pageId && f.form_id === formId).slice(0, 2),
+      client: client.status === null ? null : { status: client.status, meta_ad_account_id: lead.primary, meta_ad_account_ids: lead.extras },
+      roster: lead.roster,
+    }),
     useNonce: async (n) => !nonces.has(n) && !!nonces.add(n),
     heartbeat: async () => { effects.push('heartbeat'); },
     saveSnapshot: async (s) => ({ applied: true, as_of: s.as_of }),
@@ -70,7 +85,7 @@ function setup(opts: { clientStatus?: string | null; jwk?: any } = {}) {
     },
     overview: async () => ({}),
     list: async () => ({ rows: [], total: 0, counts: { pending: 0, approved: 0, changes: 0, rejected: 0 }, clients: [] }),
-    events: async () => [],
+    events: async () => events,
     clientStatuses: async (ids) => (client.status === null ? {} : Object.fromEntries(ids.map((id) => [id, client.status]))),
     decide: async (d) => {
       const p = proposals.get(d.id);
@@ -139,7 +154,7 @@ function setup(opts: { clientStatus?: string | null; jwk?: any } = {}) {
   };
   const admin = (payload: object, headers: Record<string, string> = { 'x-dashboard-token': 'synthetic-admin' }) =>
     send(JSON.stringify(payload), headers);
-  return { send, sign, worker, workerBody, admin, proposals, effects, nonces, jobs, client };
+  return { send, sign, worker, workerBody, admin, proposals, effects, nonces, jobs, client, lead, events };
 }
 
 const item = (over: object = {}) => ({
@@ -322,10 +337,13 @@ describe('media plan approvals', () => {
     expect(launchType('REVIEW ONLY concept')).toBe('concept');
     expect(launchType('MEDIA PLAN v2')).toBe('media_plan');
     expect(launchType('review only')).toBe('unstated');
-    expect(receiptMilestone('meta_accepted')).toBe('accepted');
-    expect(receiptMilestone('delivering')).toBe('delivering');
-    expect(receiptMilestone('not_delivering')).toBeNull();
-    expect(receiptMilestone('staged')).toBeNull();
+    expect(lifecycleStage('meta_accepted')).toBe('meta_accepted');
+    expect(lifecycleStage('delivering')).toBe('delivering');
+    expect(lifecycleStage('not_delivering')).toBeNull();
+    expect(lifecycleStage('staged')).toBeNull();
+    for (const stage of Object.keys(LIFECYCLE_LABEL)) expect(lifecycleStage(stage)).toBe(stage);
+    expect(Object.keys(LIFECYCLE_LABEL)).toEqual(
+      ['media_check', 'staged_paused', 'meta_accepted', 'delivering', 'learning', 'outcome', 'stopped']);
   });
 });
 
@@ -413,5 +431,119 @@ describe('work requests', () => {
     expect(desk.jobs[0]).toMatchObject({ status: 'completed', proposal_id: item().id, detail: 'See [link removed] [link removed]' });
     expect((await desk.worker({ ...finish, success: false })).status).toBe(409);
     expect(desk.proposals.get(item().id)!.status).toBe('pending');
+  });
+});
+
+describe('lead form check', () => {
+  const check = { action: 'worker_form_check', client_id: CLIENT, account_id: '100001', page_id: PAGE_ID, form_id: FORM_ID };
+  const noData = { ok: true, matched: false, active: false, client_active: false, checked_at: null };
+  const good = { ok: true, matched: true, active: true, client_active: true, checked_at: new Date(NOW - 3600_000).toISOString() };
+
+  it('returns only the four facts, with the real sync time', async () => {
+    const desk = setup();
+    const res = await desk.worker(check);
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual(good);
+    expect(desk.effects).toEqual(['heartbeat']);
+    expect(desk.jobs).toHaveLength(0);
+  });
+
+  it.each([
+    ['another client', { client_id: '99999999-9999-4999-8999-999999999999' }],
+    ['another page', { page_id: '200002' }],
+    ['another form', { form_id: '300002' }],
+    ['an ad account the client is not mapped to', { account_id: '100009' }],
+  ])('returns no data for %s', async (_name, over) => {
+    expect((await setup().worker({ ...check, ...over })).body).toEqual(noData);
+  });
+
+  it('returns no data for an ambiguous match or a missing client', async () => {
+    const desk = setup();
+    desk.lead.forms.push({ ...desk.lead.forms[0] });
+    expect((await desk.worker(check)).body).toEqual(noData);
+    expect((await setup({ clientStatus: null }).worker(check)).body).toEqual(noData);
+  });
+
+  it('accepts a secondary mapped buying account, but not one Reporting has removed', async () => {
+    const desk = setup();
+    const row = { client_id: CLIENT, provider: 'meta', status: 'unknown', rollup_enabled: true };
+    desk.lead.roster.push({ ...row, provider_account_id: '100003' });
+    for (const account_id of ['100002', '100003']) expect((await desk.worker({ ...check, account_id })).body).toEqual(good);
+    desk.lead.roster.push({ ...row, provider_account_id: '100002', status: 'archived' });
+    expect((await desk.worker({ ...check, account_id: '100002' })).body).toEqual(noData);
+  });
+
+  it.each([
+    ['an archived form', { status: 'ARCHIVED' }, -3600_000, true],
+    ['no form status', { status: null }, -3600_000, true],
+    ['a sync older than 6 hours', {}, -(6 * 3600_000 + 1000), true],
+    ['a sync time in the future', {}, 60_000, true],
+    ['a form that was never synced', { last_synced_at: null }, null, true],
+  ])('is not active with %s', async (_name, over, offset, matched) => {
+    const desk = setup();
+    const at = offset === null ? null : new Date(NOW + offset).toISOString();
+    Object.assign(desk.lead.forms[0], { last_synced_at: at }, over);
+    expect((await desk.worker(check)).body).toEqual({ ok: true, matched, active: false, client_active: true, checked_at: at });
+  });
+
+  it('counts a lower-case status and a sync just inside 6 hours', async () => {
+    const desk = setup();
+    Object.assign(desk.lead.forms[0], { status: 'active', last_synced_at: new Date(NOW - 6 * 3600_000).toISOString() });
+    expect((await desk.worker(check)).body).toMatchObject({ active: true });
+  });
+
+  it.each(['paused', 'onboarding'])('is not active for a %s client', async (clientStatus) => {
+    const res = await setup({ clientStatus }).worker(check);
+    expect(res.body).toMatchObject({ matched: true, active: false, client_active: false });
+  });
+
+  it.each([
+    ['an act_ prefix', { account_id: 'act_100001' }],
+    ['a short id', { page_id: '1234' }],
+    ['a 25-digit id', { form_id: '1'.repeat(25) }],
+    ['letters', { form_id: 'Lead form name' }],
+    ['a number instead of text', { account_id: 100001 }],
+    ['a missing id', { page_id: undefined }],
+    ['a client name', { client_id: 'Synthetic Client' }],
+  ])('rejects %s', async (_name, over) => {
+    const res = await setup().worker({ ...check, ...over });
+    expect(res.status).toBe(400);
+    expect(res.body).not.toHaveProperty('matched');
+  });
+
+  it('needs a fresh, unused workstation signature; a dashboard sign-in is not enough', async () => {
+    const desk = setup();
+    const body = desk.workerBody(check);
+    expect((await desk.send(body)).status).toBe(401);
+    expect((await desk.send(body, { 'x-dashboard-token': 'synthetic-admin' })).status).toBe(401);
+    expect((await desk.worker(check, { ts: NOW - 121_000 })).status).toBe(401);
+    const headers = { 'x-desk-signature': await desk.sign(body) };
+    expect((await desk.send(body, headers)).status).toBe(200);
+    expect((await desk.send(body, headers)).status).toBe(409);
+  });
+});
+
+describe('what the website is shown', () => {
+  it('accepts a Stories draft and hands it to the workstation', async () => {
+    const desk = setup();
+    expect((await desk.admin({ action: 'admin_enqueue', kind: 'draft', client_id: CLIENT, format: 'story' })).status).toBe(200);
+    expect((await desk.worker({ action: 'worker_claim' })).body.job).toMatchObject({ kind: 'draft', format: 'story' });
+    expect((await desk.admin({ action: 'admin_enqueue', kind: 'draft', client_id: CLIENT, format: 'landscape' })).status).toBe(400);
+  });
+
+  it('keeps the launch scope exact and strips local-only links from workstation notes', async () => {
+    const desk = setup();
+    const scope = 'MEDIA PLAN synthetic\nAccount 100001 / ad set 400001\nExisting budget only';
+    await desk.worker(submit({ scope }));
+    desk.events.push({ kind: 'receipt', stage: 'media_check', actor: 'workstation', created_at: '', detail: 'see http://localhost:3000/x and /Users/owner/plan.json ok' });
+    const res = await desk.admin({ action: 'admin_detail', id: item().id });
+    expect(res.body.item.scope).toBe(scope);
+    expect(res.body.events[0].detail).toBe('see [local link removed] and [local path removed] ok');
+    for (const local of ['file:///tmp/a', 'http://127.0.0.1:8080', 'https://mac.local/p', '192.168.1.4:3000/a', '~/Desktop/a.png']) {
+      expect(maskLocalLinks(local), local).toMatch(/^\[local (link|path) removed\]$/);
+    }
+    for (const fine of ['https://www.facebook.com/home/x', 'Budget 10.50 per day', 'CPL fell 10.0.1']) {
+      expect(maskLocalLinks(fine), fine).toBe(fine);
+    }
   });
 });
