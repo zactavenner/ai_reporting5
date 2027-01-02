@@ -9,14 +9,15 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { ReviewDetail, statusTone } from '@/components/creative-desk/ReviewDetail';
 import { Inspiration, Watchlist } from '@/components/creative-desk/Performance';
+import { Requests } from '@/components/creative-desk/Requests';
 import {
-  DESK_KEY, DESK_REFRESH_MS, DESK_STATUSES, STATUS_LABEL, DeskError, deskCall, deskRetry, isDeskAuthError,
-  type DeskCall, type DeskStatus,
+  DESK_KEY, DESK_REFRESH_MS, DESK_STATUSES, JOB_KINDS, STATUS_LABEL, DeskError, deskCall, deskRetry, isDeskAuthError,
+  type DeskCall, type DeskJobKind, type DeskStatus,
 } from '@/lib/creativeDesk';
 
 const PAGE = 25;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const TABS = ['reviews', 'watchlist', 'inspiration'];
+const TABS = ['reviews', 'requests', 'watchlist', 'inspiration'];
 
 function Desk({ call }: { call: DeskCall }) {
   const qc = useQueryClient();
@@ -28,6 +29,8 @@ function Desk({ call }: { call: DeskCall }) {
   const page = Math.max(0, Number.parseInt(params.get('page') ?? '0', 10) || 0);
   const id = params.get('id') ?? '';
   const validId = UUID.test(id);
+  const ask = (JOB_KINDS as readonly string[]).includes(params.get('ask') ?? '') ? (params.get('ask') as DeskJobKind) : 'refresh';
+  const reference = params.get('ref') ?? '';
 
   const withParams = (changes: Record<string, string | null>) => {
     const next = new URLSearchParams(params);
@@ -49,13 +52,22 @@ function Desk({ call }: { call: DeskCall }) {
     placeholderData: keepPreviousData,
     retry: deskRetry,
   });
+  const jobs = useQuery({
+    queryKey: [DESK_KEY, 'jobs'],
+    queryFn: () => call('admin_jobs'),
+    // Faster while something is waiting or running.
+    refetchInterval: (query) =>
+      query.state.data?.jobs.some((j) => j.status === 'queued' || j.status === 'running') ? 5_000 : DESK_REFRESH_MS,
+    retry: deskRetry,
+  });
+  const active = jobs.data?.jobs.filter((j) => j.status === 'queued' || j.status === 'running').length ?? 0;
   const fetching = useIsFetching({ queryKey: [DESK_KEY] }) > 0;
 
   const contact = overview.data?.last_contact_at;
   const recent = contact && Date.now() - Date.parse(contact) < 15 * 60_000;
   const snapshot = overview.data?.snapshot;
   const counts = list.data?.counts;
-  const failed = overview.isError || list.isError;
+  const failed = overview.isError || list.isError || jobs.isError;
 
   const noReport = (
     <p className="rounded-2xl border border-border p-6 text-sm text-muted-foreground">
@@ -80,7 +92,7 @@ function Desk({ call }: { call: DeskCall }) {
             <div className="flex items-center gap-2 rounded-full border border-border px-3 py-1.5 text-xs" role="status">
               <span className={`h-2 w-2 rounded-full ${recent ? 'bg-primary' : contact ? 'bg-warning' : 'bg-muted-foreground/40'}`} />
               {!overview.data ? 'Workstation status unavailable'
-                : contact ? `Workstation last contact ${formatDistanceToNow(new Date(contact), { addSuffix: true })}`
+                : contact ? `Workstation ${recent ? 'online' : 'offline'} · seen ${formatDistanceToNow(new Date(contact), { addSuffix: true })}`
                   : 'Workstation has not connected yet'}
             </div>
             <Button variant="outline" size="icon" aria-label="Refresh" onClick={() => qc.invalidateQueries({ queryKey: [DESK_KEY] })}>
@@ -97,11 +109,14 @@ function Desk({ call }: { call: DeskCall }) {
 
         <Tabs value={tab} onValueChange={(v) => update({ tab: v === 'reviews' ? null : v, id: null })}>
           <TabsList className="w-full sm:w-auto">
-            <TabsTrigger value="reviews" className="flex-1 sm:flex-none">
+            <TabsTrigger value="reviews" className="flex-1 px-1.5 text-xs sm:flex-none sm:px-3 sm:text-sm">
               Reviews{counts?.pending ? ` · ${counts.pending}` : ''}
             </TabsTrigger>
-            <TabsTrigger value="watchlist" className="flex-1 sm:flex-none">Watchlist</TabsTrigger>
-            <TabsTrigger value="inspiration" className="flex-1 sm:flex-none">Inspiration</TabsTrigger>
+            <TabsTrigger value="requests" className="flex-1 px-1.5 text-xs sm:flex-none sm:px-3 sm:text-sm">
+              Requests{active ? ` · ${active}` : ''}
+            </TabsTrigger>
+            <TabsTrigger value="watchlist" className="flex-1 px-1.5 text-xs sm:flex-none sm:px-3 sm:text-sm">Watchlist</TabsTrigger>
+            <TabsTrigger value="inspiration" className="flex-1 px-1.5 text-xs sm:flex-none sm:px-3 sm:text-sm">Inspiration</TabsTrigger>
           </TabsList>
 
           <TabsContent value="reviews" className="mt-4">
@@ -185,6 +200,21 @@ function Desk({ call }: { call: DeskCall }) {
             </div>
           </TabsContent>
 
+          <TabsContent value="requests" className="mt-4">
+            <Requests
+              call={call}
+              jobs={jobs.data?.jobs}
+              accounts={snapshot?.accounts ?? []}
+              sources={snapshot?.sources ?? []}
+              activeClientIds={overview.data?.active_client_ids ?? []}
+              lastSeen={contact ?? null}
+              online={!!recent}
+              kind={ask}
+              sourceId={reference}
+              onChoose={update}
+            />
+          </TabsContent>
+
           <TabsContent value="watchlist" className="mt-4">
             {snapshot ? <Watchlist accounts={snapshot.accounts} asOf={snapshot.as_of} /> : noReport}
           </TabsContent>
@@ -215,6 +245,16 @@ export default function CreativeDeskPage() {
     if (denied) qc.removeQueries({ queryKey: [DESK_KEY] });
   }, [denied, qc]);
   useEffect(() => () => qc.removeQueries({ queryKey: [DESK_KEY] }), [qc]);
+  // Signing out (or in again) in another tab drops what this tab holds.
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== null && e.key !== 'dashboard_session_token') return;
+      if (!localStorage.getItem('dashboard_session_token')) setDenied(new DeskError(401, 'signed_out'));
+      else qc.resetQueries({ queryKey: [DESK_KEY] });
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, [qc]);
 
   if (!denied) return <Desk call={call} />;
 

@@ -7,28 +7,40 @@ import { MemoryRouter } from 'react-router-dom';
 import CreativeDeskPage from '@/pages/CreativeDeskPage';
 
 const ID = '33333333-3333-4333-8333-333333333333';
-const server = vi.hoisted(() => ({ expired: false }));
+const server = vi.hoisted(() => ({ expired: false, scope: 'REVIEW ONLY concept', sent: [] as any[] }));
 
 vi.mock('@/integrations/supabase/client', () => {
   const item = {
     id: '33333333-3333-4333-8333-333333333333', client_id: '11111111-1111-4111-8111-111111111111', client: 'Synthetic Client',
     digest: 'a'.repeat(64), version: 2, headline: 'Synthetic private headline', format: 'feed', status: 'pending',
     submitted_at: '2027-01-01T10:00:00Z', reviewer: null, reviewed_at: null, hold: null,
-    primary: 'Primary', cta: 'Learn more', disclosure: 'Disclosure', rationale: 'Why', source_url: '', scope: 'Scope', note: null,
+    primary: 'Primary', cta: 'Learn more', disclosure: 'Disclosure', rationale: 'Why', source_url: '', note: null,
   };
   const answers: Record<string, unknown> = {
-    admin_overview: { snapshot: null, last_contact_at: null },
+    admin_overview: { snapshot: null, last_contact_at: null, active_client_ids: [] },
+    admin_jobs: {
+      jobs: [{
+        id: '55555555-5555-4555-8555-555555555555', kind: 'cycle', status: 'completed', client_id: null, client: null,
+        source_id: null, source_title: null, format: null, topic: null, requested_by: 'Synthetic Admin',
+        requested_at: '2027-01-01T10:00:00Z', claimed_at: '2027-01-01T10:01:00Z', finished_at: '2027-01-01T10:02:00Z',
+        detail: 'Synthetic private outcome', proposal_id: item.id,
+      }],
+    },
+    admin_enqueue: { id: '55555555-5555-4555-8555-555555555556', duplicate: false },
     admin_list: { items: [item], total: 1, counts: { pending: 1, approved: 0, changes: 0, rejected: 0 }, clients: [] },
-    admin_detail: { item, events: [] },
     admin_preview: { preview: 'data:image/jpeg;base64,/9j/AA==' },
   };
   return {
     supabase: {
       functions: {
-        invoke: async (_name: string, { body }: { body: { action: string } }) =>
-          server.expired
-            ? { data: null, error: { message: 'non-2xx', context: new Response(JSON.stringify({ ok: false, error: 'Invalid or expired dashboard session' }), { status: 401 }) } }
-            : { data: answers[body.action], error: null },
+        invoke: async (_name: string, { body }: { body: { action: string } }) => {
+          server.sent.push(body);
+          if (server.expired) {
+            return { data: null, error: { message: 'non-2xx', context: new Response(JSON.stringify({ ok: false, error: 'Invalid or expired dashboard session' }), { status: 401 }) } };
+          }
+          if (body.action === 'admin_detail') return { data: { item: { ...item, scope: server.scope }, events: [] }, error: null };
+          return { data: answers[body.action], error: null };
+        },
       },
     },
   };
@@ -37,13 +49,18 @@ vi.mock('@/integrations/supabase/client', () => {
 afterEach(() => {
   cleanup();
   server.expired = false;
+  server.scope = 'REVIEW ONLY concept';
+  server.sent.length = 0;
 });
 
-function open() {
+// jsdom has no ResizeObserver, which the radio buttons use.
+globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} };
+
+function open(path = `/creative-desk?id=${ID}`) {
   const client = new QueryClient();
   render(
     <QueryClientProvider client={client}>
-      <MemoryRouter initialEntries={[`/creative-desk?id=${ID}`]}>
+      <MemoryRouter initialEntries={[path]}>
         <CreativeDeskPage />
       </MemoryRouter>
     </QueryClientProvider>,
@@ -75,6 +92,36 @@ describe('Creative Desk page', () => {
     await screen.findByText('Please sign in again');
     expect(screen.queryByText('Synthetic private headline')).toBeNull();
     expect(screen.queryByRole('img')).toBeNull();
+    await vi.waitFor(() => expect(client.getQueryCache().findAll({ queryKey: ['creative-desk'] })).toHaveLength(0));
+  });
+});
+
+describe('Creative Desk approvals and requests', () => {
+  it('needs a second, separate tick before a media plan version can be approved', async () => {
+    server.scope = 'MEDIA PLAN synthetic';
+    open();
+    fireEvent.load(await screen.findByRole('img', { name: /creative preview/i }));
+    const [reviewed, spend] = screen.getAllByRole('checkbox');
+    fireEvent.click(reviewed);
+    expect(approveButton().disabled).toBe(true);
+    fireEvent.click(spend);
+    expect(approveButton().disabled).toBe(false);
+    fireEvent.click(approveButton());
+    await vi.waitFor(() =>
+      expect(server.sent.find((b) => b.action === 'admin_decide')).toMatchObject({ decision: 'approved', media_plan_ack: true }));
+  });
+
+  it('sends only the chosen request, and drops requests when the session is refused', async () => {
+    const client = open('/creative-desk?tab=requests&ask=cycle');
+    await screen.findByText('Synthetic private outcome');
+    fireEvent.click(screen.getByRole('button', { name: /add to queue/i }));
+    await vi.waitFor(() =>
+      expect(server.sent.find((b) => b.action === 'admin_enqueue')).toEqual({ action: 'admin_enqueue', kind: 'cycle' }));
+
+    server.expired = true;
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await screen.findByText('Please sign in again');
+    expect(screen.queryByText('Synthetic private outcome')).toBeNull();
     await vi.waitFor(() => expect(client.getQueryCache().findAll({ queryKey: ['creative-desk'] })).toHaveLength(0));
   });
 });

@@ -1,7 +1,7 @@
 import { supabase } from '@/integrations/supabase/client';
 import { dashboardAuthHeaders } from '@/lib/dashboardAuthHeaders';
 import type {
-  DeskAccount, DeskDetail, DeskEvent, DeskSource, DeskStatus, DeskSummary,
+  DeskAccount, DeskDetail, DeskEvent, DeskJob, DeskJobKind, DeskJobStatus, DeskSource, DeskStatus, DeskSummary,
 } from '../../supabase/functions/_shared/creativeDesk/contract';
 
 export * from '../../supabase/functions/_shared/creativeDesk/contract';
@@ -17,7 +17,10 @@ export interface DeskResponses {
   admin_overview: {
     snapshot: { as_of: string; received_at: string; accounts: DeskAccount[]; sources: DeskSource[] } | null;
     last_contact_at: string | null;
+    active_client_ids: string[];
   };
+  admin_jobs: { jobs: DeskJob[] };
+  admin_enqueue: { id: string; duplicate: boolean };
   admin_list: {
     items: DeskSummary[]; total: number; counts: Record<DeskStatus, number>;
     clients: Array<{ client_id: string; client: string }>;
@@ -62,4 +65,16 @@ export const DESK_REFRESH_MS = 20_000;
 
 export const STATUS_LABEL: Record<DeskStatus, string> = {
   pending: 'Pending', approved: 'Approved', changes: 'Changes', rejected: 'Rejected',
+};
+
+export const JOB_LABEL: Record<DeskJobKind, string> = {
+  refresh: 'Check performance',
+  cycle: 'Run creative cycle',
+  paid: 'Find public ads',
+  organic: 'Find organic posts',
+  draft: 'Create review draft',
+};
+
+export const JOB_STATUS_LABEL: Record<DeskJobStatus, string> = {
+  queued: 'Queued', running: 'Running', completed: 'Completed', failed: 'Failed',
 };

@@ -1,10 +1,14 @@
 // Request handling for `creative-desk`. Two separate callers, two separate proofs:
 //   worker_*  the owner's workstation, Ed25519 signature over the raw body + one-time nonce
 //   admin_*   a dashboard admin/owner (authorizeOperator); service_role is not a reviewer
-// A signed workstation call can never record a decision. Nothing here touches ads,
-// launches, notifications or publishing. Payloads are never logged.
+// A signed workstation call can never record a decision. Work requests are a fixed
+// list of kinds the workstation pulls; nothing here touches ads, launches,
+// notifications or publishing. Payloads are never logged.
 import { base64UrlDecodeBytes } from '../dashboardTokenCore.ts';
-import { DESK_STATUSES, isAllowedSourceUrl, type DeskStatus } from './contract.ts';
+import {
+  DESK_STATUSES, DRAFT_FORMATS, JOB_KINDS, MAX_OUTSTANDING_JOBS, RESEARCH_TOPICS,
+  isAllowedSourceUrl, needsSpendAck, type DeskStatus,
+} from './contract.ts';
 import type { DeskStore, ProposalContent, ProposalRow } from './store.ts';
 
 export const WORKSTATION_PUBLIC_JWK = {
@@ -22,8 +26,10 @@ const SHA256 = /^[0-9a-f]{64}$/;
 const PREVIEW = /^data:image\/jpeg;base64,[A-Za-z0-9+/]+={0,2}$/;
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$/;
 
-const WORKER_ACTIONS = ['worker_snapshot', 'worker_submit', 'worker_status', 'worker_receipt'];
-const ADMIN_ACTIONS = ['admin_overview', 'admin_list', 'admin_detail', 'admin_preview', 'admin_decide'];
+const WORKER_ACTIONS = ['worker_snapshot', 'worker_submit', 'worker_status', 'worker_receipt', 'worker_claim', 'worker_finish'];
+const ADMIN_ACTIONS = [
+  'admin_overview', 'admin_list', 'admin_detail', 'admin_preview', 'admin_decide', 'admin_jobs', 'admin_enqueue',
+];
 
 // Zod is injected so this file runs unchanged under Deno and the test runner.
 export function makeSchemas(z: any) {
@@ -72,7 +78,22 @@ export function makeSchemas(z: any) {
     decide: z.object({
       id: uuid, digest, decision: z.enum(['approved', 'changes', 'rejected']),
       note: z.string().trim().max(2000).default(''),
+      media_plan_ack: z.boolean().default(false),
     }).refine((v: any) => v.decision === 'approved' || v.note.length > 0, { message: 'note_required', path: ['note'] }),
+    finish: z.object({ id: uuid, success: z.boolean(), detail: z.string().max(500), proposal_id: uuid.nullable() }),
+    enqueue: z.object({
+      action: z.string(),
+      kind: z.enum(JOB_KINDS),
+      client_id: uuid.nullable().default(null),
+      source_id: z.string().min(1).max(200).nullable().default(null),
+      format: z.enum(DRAFT_FORMATS).nullable().default(null),
+      topic: z.enum(RESEARCH_TOPICS).nullable().default(null),
+    }).strict().refine((v: any) => {
+      // Each kind takes exactly its own choices and nothing else.
+      if (v.kind === 'draft') return !!v.client_id && !!v.format && !v.topic;
+      const research = v.kind === 'paid' || v.kind === 'organic';
+      return !v.client_id && !v.source_id && !v.format && !!v.topic === research;
+    }, { message: 'params_not_allowed', path: ['kind'] }),
   };
 }
 
@@ -98,12 +119,30 @@ export function holdEffect(stage: string): 'hold' | 'release' | null {
   return null;
 }
 
-/** Why a proposal cannot be approved right now, or null. */
+/** True only when Reporting confirms the client is active. Unknown or missing is not active. */
+export const isClientActive = (clientStatus: string | null | undefined) =>
+  String(clientStatus ?? '').toLowerCase() === 'active';
+
+/** Why a proposal cannot be approved (or launched) right now, or null. */
 export function holdReason(holdText: string | null, clientStatus: string | null | undefined): string | null {
   if (holdText) return holdText;
-  const s = String(clientStatus ?? '').toLowerCase();
+  if (isClientActive(clientStatus)) return null;
+  if (clientStatus === null || clientStatus === undefined) return 'This client was not found in Reporting';
+  const s = clientStatus.toLowerCase();
   if (s === 'paused' || s === 'on_hold') return 'This client is paused in Reporting';
-  return null;
+  return 'This client is not active in Reporting';
+}
+
+/** The workstation's outcome text, stored without markup or links. */
+export function plainDetail(value: string): string {
+  return value
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/[<>]/g, ' ')
+    .replace(/\b(?:(?:https?|ftp|file|data|javascript|mailto|tel|vbscript):\S+|www\.\S+)/gi, '[link removed]')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+    .slice(0, 500);
 }
 
 async function readLimited(req: Request): Promise<Uint8Array | null> {
@@ -211,12 +250,48 @@ export function createDeskHandler(deps: DeskDeps) {
       const parsed = schemas.status.safeParse(body);
       if (!parsed.success) return invalid(parsed);
       const rows = parsed.data.ids.length ? await store.getStatuses(parsed.data.ids) : [];
+      const statuses = await store.clientStatuses(rows.map((r) => r.client_id));
+      await store.expireJobs();
       return ok({
         items: rows.map((r) => ({
           id: r.id, client_id: r.client_id, digest: r.digest, status: r.status,
           reviewer: r.reviewer, reviewed_at: r.reviewed_at, note: r.note,
+          hold: holdReason(r.hold_reason, statuses[r.client_id]),
+          client_active: isClientActive(statuses[r.client_id]),
         })),
+        jobs_pending: await store.hasQueuedJobs(),
       });
+    }
+
+    if (action === 'worker_claim') {
+      // A draft for a client that stopped being active is closed, not handed out.
+      for (let i = 0; i < MAX_OUTSTANDING_JOBS; i++) {
+        const job = await store.claimJob();
+        if (!job) break;
+        if (job.kind === 'draft') {
+          const statuses = await store.clientStatuses([job.client_id!]);
+          if (!isClientActive(statuses[job.client_id!])) {
+            await store.finishJob(job.id, false, 'Not started: this client is not active in Reporting.', null);
+            continue;
+          }
+        }
+        const { id, kind, client_id, source_id, format, topic } = job;
+        return ok({ job: { id, kind, client_id, source_id, format, topic } });
+      }
+      return ok({ job: null });
+    }
+
+    if (action === 'worker_finish') {
+      const parsed = schemas.finish.safeParse(body);
+      if (!parsed.success) return invalid(parsed);
+      const { id, success, detail, proposal_id } = parsed.data;
+      await store.expireJobs();
+      const job = await store.getJob(id);
+      if (!job) return fail('not_found', 404);
+      if (job.status !== 'running') return fail('job_not_running', 409);
+      if (proposal_id && !(await store.getProposal(proposal_id))) return fail('proposal_not_found', 404);
+      if (!(await store.finishJob(id, success, plainDetail(detail), proposal_id))) return fail('job_not_running', 409);
+      return ok({ id, status: success ? 'completed' : 'failed' });
     }
 
     const parsed = schemas.receipt.safeParse(body);
@@ -236,7 +311,49 @@ export function createDeskHandler(deps: DeskDeps) {
     if (auth.via === 'service_role' || !(auth.memberId || auth.userId)) return fail('operator_identity_required', 403);
     if (!ADMIN_ACTIONS.includes(action)) return fail('unknown_action', 400);
 
-    if (action === 'admin_overview') return ok(await store.overview());
+    if (action === 'admin_overview') {
+      const overview = await store.overview();
+      const accounts = (overview.snapshot as { accounts?: Array<{ client_id: string }> } | null)?.accounts ?? [];
+      const ids = [...new Set(accounts.map((a) => a.client_id))];
+      const statuses = await store.clientStatuses(ids);
+      return ok({ ...overview, active_client_ids: ids.filter((id) => isClientActive(statuses[id])) });
+    }
+
+    if (action === 'admin_jobs') {
+      await store.expireJobs();
+      return ok({ jobs: await store.listJobs() });
+    }
+
+    if (action === 'admin_enqueue') {
+      const parsed = schemas.enqueue.safeParse(body);
+      if (!parsed.success) return invalid(parsed);
+      const r = parsed.data;
+      let client: string | null = null;
+      let sourceTitle: string | null = null;
+      if (r.kind === 'draft') {
+        // Only a client and reference the workstation itself reported can be requested.
+        const snapshot = await store.currentSnapshot();
+        if (!snapshot) return fail('no_snapshot', 409);
+        const account = snapshot.accounts.find((a) => a.client_id === r.client_id);
+        if (!account) return fail('unknown_client', 400);
+        if (r.source_id) {
+          const source = snapshot.sources.find((x) => x.id === r.source_id);
+          if (!source) return fail('unknown_source', 400);
+          sourceTitle = source.title;
+        }
+        const statuses = await store.clientStatuses([account.client_id]);
+        if (!isClientActive(statuses[account.client_id])) return fail('client_not_active', 409);
+        client = account.name;
+      }
+      const out = await store.enqueueJob({
+        kind: r.kind, client_id: r.client_id, client, source_id: r.source_id, source_title: sourceTitle,
+        format: r.format, topic: r.topic,
+        actor: auth.memberName || `operator ${auth.userId}`,
+        actorId: auth.memberId || auth.userId!,
+      });
+      if (out.result === 'queue_full' || out.result === 'cooldown') return fail(out.result, 429);
+      return ok({ id: out.id, duplicate: out.result === 'duplicate' });
+    }
 
     if (action === 'admin_list') {
       const parsed = schemas.list.safeParse(body);
@@ -276,12 +393,13 @@ export function createDeskHandler(deps: DeskDeps) {
 
     const parsed = schemas.decide.safeParse(body);
     if (!parsed.success) return invalid(parsed);
-    const { id, digest, decision, note } = parsed.data;
+    const { id, digest, decision, note, media_plan_ack } = parsed.data;
     const current = await store.getProposal(id);
     if (!current) return fail('not_found', 404);
     if (current.digest !== digest) return fail('digest_conflict', 409);
     if (current.status !== 'pending') return fail('already_decided', 409);
     if (decision === 'approved') {
+      if (needsSpendAck(current.scope) && !media_plan_ack) return fail('media_plan_ack_required', 409);
       const statuses = await store.clientStatuses([current.client_id]);
       if (holdReason(current.hold_reason, statuses[current.client_id])) return fail('on_hold', 409);
     }

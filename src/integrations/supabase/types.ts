@@ -12078,6 +12078,72 @@ export type Database = {
           },
         ]
       }
+      creative_desk_jobs: {
+        Row: {
+          claimed_at: string | null
+          client: string | null
+          client_id: string | null
+          detail: string
+          finished_at: string | null
+          format: string | null
+          id: string
+          kind: string
+          proposal_id: string | null
+          requested_at: string
+          requested_by: string
+          requested_by_id: string
+          source_id: string | null
+          source_title: string | null
+          status: string
+          topic: string | null
+        }
+        ComputedFields: never
+        Insert: {
+          claimed_at?: string | null
+          client?: string | null
+          client_id?: string | null
+          detail?: string
+          finished_at?: string | null
+          format?: string | null
+          id?: string
+          kind: string
+          proposal_id?: string | null
+          requested_at?: string
+          requested_by: string
+          requested_by_id: string
+          source_id?: string | null
+          source_title?: string | null
+          status?: string
+          topic?: string | null
+        }
+        Update: {
+          claimed_at?: string | null
+          client?: string | null
+          client_id?: string | null
+          detail?: string
+          finished_at?: string | null
+          format?: string | null
+          id?: string
+          kind?: string
+          proposal_id?: string | null
+          requested_at?: string
+          requested_by?: string
+          requested_by_id?: string
+          source_id?: string | null
+          source_title?: string | null
+          status?: string
+          topic?: string | null
+        }
+        Relationships: [
+          {
+            foreignKeyName: "creative_desk_jobs_proposal_id_fkey"
+            columns: ["proposal_id"]
+            isOneToOne: false
+            referencedRelation: "creative_desk_proposals"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       creative_desk_nonces: {
         Row: {
           action: string
@@ -30657,6 +30723,51 @@ export type Database = {
       complete_hyperframes_render: {
         Args: { job_id: string; lease_token: string; media_url: string }
         Returns: string
+      }
+      creative_desk_claim_job: {
+        Args: Record<PropertyKey, never>
+        Returns: {
+          claimed_at: string | null
+          client: string | null
+          client_id: string | null
+          detail: string
+          finished_at: string | null
+          format: string | null
+          id: string
+          kind: string
+          proposal_id: string | null
+          requested_at: string
+          requested_by: string
+          requested_by_id: string
+          source_id: string | null
+          source_title: string | null
+          status: string
+          topic: string | null
+        }[]
+        SetofOptions: {
+          from: "*"
+          to: "creative_desk_jobs"
+          isOneToOne: false
+          isSetofReturn: true
+        }
+      }
+      creative_desk_enqueue_job: {
+        Args: {
+          p_actor: string
+          p_actor_id: string
+          p_client: string
+          p_client_id: string
+          p_format: string
+          p_kind: string
+          p_source_id: string
+          p_source_title: string
+          p_topic: string
+        }
+        Returns: Json
+      }
+      creative_desk_expire_jobs: {
+        Args: Record<PropertyKey, never>
+        Returns: undefined
       }
       find_unenriched_leads: {
         Args: { p_client_id: string; p_limit?: number }

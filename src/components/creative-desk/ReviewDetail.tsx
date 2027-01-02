@@ -8,8 +8,8 @@ import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Textarea } from '@/components/ui/textarea';
 import {
-  DESK_KEY, DESK_REFRESH_MS, STATUS_LABEL, DeskError, deskRetry, isAllowedSourceUrl,
-  type DeskCall, type DeskDecision, type DeskDetail, type DeskEvent, type DeskStatus,
+  DESK_KEY, DESK_REFRESH_MS, STATUS_LABEL, DeskError, deskRetry, isAllowedSourceUrl, launchType, needsSpendAck,
+  receiptMilestone, type DeskCall, type DeskDecision, type DeskDetail, type DeskEvent, type DeskStatus,
 } from '@/lib/creativeDesk';
 
 export const statusTone: Record<DeskStatus, string> = {
@@ -25,11 +25,33 @@ const DECISION_ERRORS: Record<string, string> = {
   already_decided: 'This version was already decided. The latest decision is shown.',
   on_hold: 'This creative is on hold and cannot be approved.',
   digest_conflict: 'The version on screen no longer matches. Reopen it and review again.',
+  media_plan_ack_required: 'Tick the spend acknowledgement to approve this version.',
+};
+
+const LAUNCH = {
+  concept: {
+    title: 'Concept only',
+    text: 'Approving records your creative review. It does not launch anything or authorize spend.',
+    tone: 'border-border bg-secondary/60',
+  },
+  media_plan: {
+    title: 'Conditional launch — media plan',
+    text: "If the owner's workstation has armed this exact plan for release, approval may immediately use the existing ad set budget after fresh checks succeed. Only the workstation can arm a plan.",
+    tone: 'border-warning/60 bg-warning/10',
+  },
+  unstated: {
+    title: 'Launch type not stated',
+    text: 'The workstation did not mark this as review only or as a media plan. Treat approval as if it could lead to spend.',
+    tone: 'border-warning/60 bg-warning/10',
+  },
 };
 
 function eventTitle(e: DeskEvent) {
   if (e.kind === 'submitted') return 'Submitted for review';
   if (e.kind === 'decision') return e.stage === 'changes' ? 'Changes requested' : STATUS_LABEL[e.stage as DeskStatus] ?? e.stage;
+  const milestone = receiptMilestone(e.stage);
+  if (milestone === 'accepted') return 'Accepted by Meta — not proof of delivery';
+  if (milestone === 'delivering') return 'Delivery reported';
   return `Workstation update: ${e.stage}`;
 }
 
@@ -47,10 +69,15 @@ const orDash = (v: string) => v || <span className="text-muted-foreground">Not p
 function DecisionPanel({ item, call, imageReady }: { item: DeskDetail; call: DeskCall; imageReady: boolean }) {
   const qc = useQueryClient();
   const [reviewed, setReviewed] = useState(false);
+  const [spendAck, setSpendAck] = useState(false);
+  const spends = needsSpendAck(item.scope);
   const [note, setNote] = useState('');
   const decide = useMutation({
     mutationFn: (decision: DeskDecision) =>
-      call('admin_decide', { id: item.id, digest: item.digest, decision, note: note.trim() }),
+      call('admin_decide', {
+        id: item.id, digest: item.digest, decision, note: note.trim(),
+        media_plan_ack: decision === 'approved' && spends && spendAck,
+      }),
     onSuccess: (_, decision) => toast.success(decision === 'approved' ? 'Creative approved' : decision === 'changes' ? 'Changes requested' : 'Creative rejected'),
     onError: (error: DeskError) => toast.error(DECISION_ERRORS[error.message] ?? 'The decision was not saved. Try again.'),
     onSettled: () => qc.invalidateQueries({ queryKey: [DESK_KEY] }),
@@ -66,6 +93,15 @@ function DecisionPanel({ item, call, imageReady }: { item: DeskDetail; call: Des
           I reviewed <strong>version {item.version}</strong> for {item.client}: the image, all text and the disclosure.
         </span>
       </label>
+      {spends && (
+        <label className="mt-3 flex cursor-pointer items-start gap-3 rounded-xl border border-warning/60 bg-warning/10 p-3 text-sm">
+          <Checkbox className="mt-0.5" checked={spendAck} disabled={!imageReady} onCheckedChange={(v) => setSpendAck(v === true)} />
+          <span>
+            <strong>Media plan:</strong> I understand approval may immediately spend the existing ad set budget, once the
+            workstation's fresh checks succeed.
+          </span>
+        </label>
+      )}
       <Textarea
         className="mt-3 min-h-[72px] bg-background"
         placeholder="Note — required to request changes or reject"
@@ -75,7 +111,7 @@ function DecisionPanel({ item, call, imageReady }: { item: DeskDetail; call: Des
         onChange={(e) => setNote(e.target.value)}
       />
       <div className="mt-3 flex flex-col gap-2 sm:flex-row">
-        <Button className="h-11 flex-1" disabled={busy || !reviewed || !imageReady || !!item.hold} onClick={() => decide.mutate('approved')}>
+        <Button className="h-11 flex-1" disabled={busy || !reviewed || (spends && !spendAck) || !imageReady || !!item.hold} onClick={() => decide.mutate('approved')}>
           {busy ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Check className="mr-2 h-4 w-4" />}
           Approve this version
         </Button>
@@ -105,6 +141,7 @@ export function ReviewDetail({ id, call }: { id: string; call: DeskCall }) {
     queryFn: () => call('admin_preview', { id, digest }),
     enabled: !!digest,
     staleTime: Infinity,
+    gcTime: 0, // the private image is dropped as soon as it is not on screen
     retry: deskRetry,
   });
 
@@ -124,6 +161,11 @@ export function ReviewDetail({ id, call }: { id: string; call: DeskCall }) {
   const { item, events } = detail.data;
   const image = preview.data?.preview;
   const version = `${item.id}:${item.digest}`;
+  const launch = LAUNCH[launchType(item.scope)];
+  // Events are newest first; the latest report of each milestone is shown.
+  const reported = (m: 'accepted' | 'delivering') => events.find((e) => e.kind === 'receipt' && receiptMilestone(e.stage) === m);
+  const accepted = reported('accepted');
+  const delivering = reported('delivering');
 
   return (
     <article className="space-y-4" aria-label={`Proposal for ${item.client}`}>
@@ -152,12 +194,12 @@ export function ReviewDetail({ id, call }: { id: string; call: DeskCall }) {
           <div><strong>On hold.</strong> {item.hold}. {item.status === 'pending' ? 'Approval is blocked.' : 'Do not launch while held.'}</div>
         </div>
       )}
-      <div className="flex gap-3 rounded-2xl border border-border bg-secondary/60 p-3 text-xs leading-relaxed text-muted-foreground">
-        <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
-        <p>
-          A review here does not authorize spend. Launching also needs the owner's separate, exact, pre-authorized media plan
-          on the connected workstation.
-        </p>
+      <div role="note" aria-label="Launch type" className={`flex gap-3 rounded-2xl border p-3 text-sm ${launch.tone}`}>
+        <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0" />
+        <div>
+          <p className="font-semibold">{launch.title}</p>
+          <p className="text-xs leading-relaxed text-muted-foreground">{launch.text}</p>
+        </div>
       </div>
 
       <div className="grid items-start gap-4 xl:grid-cols-2">
@@ -190,7 +232,7 @@ export function ReviewDetail({ id, call }: { id: string; call: DeskCall }) {
               <a href={item.source_url} target="_blank" rel="noopener noreferrer" className="inline-flex items-start gap-1 break-all text-primary underline-offset-2 hover:underline">
                 {item.source_url} <ExternalLink className="mt-1 h-3 w-3 shrink-0" />
               </a>
-            ) : item.source_url}
+            ) : 'Link not shown (not an approved public source)'}
           </Field>
           <Field label="Placement">{orDash(item.format)}</Field>
           <Field label="Launch scope">{orDash(item.scope)}</Field>
@@ -210,6 +252,18 @@ export function ReviewDetail({ id, call }: { id: string; call: DeskCall }) {
 
       <section aria-label="History" className="rounded-2xl border border-border bg-card p-4">
         <h3 className="text-sm font-semibold">History</h3>
+        {(item.status === 'approved' || accepted || delivering) && (
+          <dl className="mt-2 grid gap-2 text-xs sm:grid-cols-2">
+            <div className="rounded-xl border border-border p-2">
+              <dt className="text-muted-foreground">Accepted by Meta</dt>
+              <dd className="font-medium">{accepted ? stamp(accepted.created_at) : 'Not reported'}</dd>
+            </div>
+            <div className="rounded-xl border border-border p-2">
+              <dt className="text-muted-foreground">Delivery (ad actually running)</dt>
+              <dd className="font-medium">{delivering ? stamp(delivering.created_at) : 'Not reported'}</dd>
+            </div>
+          </dl>
+        )}
         <ol className="mt-2 space-y-3">
           {events.map((e, i) => (
             <li key={`${e.created_at}-${i}`} className="border-l-2 border-border pl-3 text-sm">

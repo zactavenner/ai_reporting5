@@ -1,6 +1,8 @@
 // Database access for Creative Desk. Only creative_desk_* tables are written;
-// `clients` is read (id, status) so a paused client cannot be approved.
-import type { DeskAccount, DeskDecision, DeskEvent, DeskSource, DeskStatus } from './contract.ts';
+// `clients` is read (id, status) so a client that is not active cannot be approved.
+import type {
+  DeskAccount, DeskDecision, DeskDraftFormat, DeskEvent, DeskJob, DeskJobKind, DeskSource, DeskStatus, DeskTopic,
+} from './contract.ts';
 
 export interface ProposalContent {
   id: string; client_id: string; client: string; digest: string; version: number;
@@ -12,6 +14,11 @@ export interface ProposalRow extends Omit<ProposalContent, 'preview'> {
   preview?: string;
   status: DeskStatus; reviewer: string | null; reviewed_at: string | null; note: string | null;
   hold_reason: string | null; submitted_at: string;
+}
+
+export interface NewJob {
+  kind: DeskJobKind; client_id: string | null; client: string | null; source_id: string | null;
+  source_title: string | null; format: DeskDraftFormat | null; topic: DeskTopic | null; actor: string; actorId: string;
 }
 
 export interface DeskStore {
@@ -31,9 +38,23 @@ export interface DeskStore {
   clientStatuses(ids: string[]): Promise<Record<string, string | null>>;
   /** Atomic: changes a row only while it is still pending with this digest (and unheld, for approval). */
   decide(d: { id: string; digest: string; decision: DeskDecision; note: string | null; reviewer: string; reviewerId: string }): Promise<ProposalRow | null>;
+  currentSnapshot(): Promise<{ accounts: DeskAccount[]; sources: DeskSource[] } | null>;
+  expireJobs(): Promise<void>;
+  /** Atomic dedup, cap and cooldown. */
+  enqueueJob(job: NewJob): Promise<{ result: 'queued' | 'duplicate' | 'queue_full' | 'cooldown'; id?: string }>;
+  /** Atomic: the oldest queued request becomes running and is never handed out again. */
+  claimJob(): Promise<DeskJob | null>;
+  getJob(id: string): Promise<DeskJob | null>;
+  /** False unless the request was still running. */
+  finishJob(id: string, success: boolean, detail: string, proposalId: string | null): Promise<boolean>;
+  hasQueuedJobs(): Promise<boolean>;
+  listJobs(): Promise<DeskJob[]>;
 }
 
 const PROPOSALS = 'creative_desk_proposals';
+const JOBS = 'creative_desk_jobs';
+const JOB_COLUMNS =
+  'id,kind,status,client_id,client,source_id,source_title,format,topic,requested_by,requested_at,claimed_at,finished_at,detail,proposal_id';
 const COLUMNS =
   'id,client_id,client,digest,version,headline,primary:primary_text,cta,disclosure,rationale,source_url,format,scope,status,reviewer,reviewed_at,note,hold_reason,submitted_at';
 
@@ -85,7 +106,7 @@ export function createSupabaseStore(sb: any): DeskStore {
     },
 
     async getStatuses(ids) {
-      return check<any>(await sb.from(PROPOSALS).select('id,client_id,digest,status,reviewer,reviewed_at,note').in('id', ids)).data ?? [];
+      return check<any>(await sb.from(PROPOSALS).select('id,client_id,digest,status,reviewer,reviewed_at,note,hold_reason').in('id', ids)).data ?? [];
     },
 
     async appendReceipt(id, stage, detail, hold) {
@@ -161,6 +182,48 @@ export function createSupabaseStore(sb: any): DeskStore {
       if (decision === 'approved') q = q.is('hold_reason', null);
       const res = check<any>(await q.select(COLUMNS));
       return res.data?.[0] ?? null;
+    },
+
+    async currentSnapshot() {
+      const res = check<any>(await sb.from('creative_desk_snapshot').select('accounts,sources').eq('id', 1).maybeSingle());
+      return res.data ?? null;
+    },
+
+    async expireJobs() {
+      check(await sb.rpc('creative_desk_expire_jobs'));
+    },
+
+    async enqueueJob(j) {
+      return check<any>(await sb.rpc('creative_desk_enqueue_job', {
+        p_kind: j.kind, p_client_id: j.client_id, p_client: j.client, p_source_id: j.source_id,
+        p_source_title: j.source_title, p_format: j.format, p_topic: j.topic, p_actor: j.actor, p_actor_id: j.actorId,
+      })).data;
+    },
+
+    async claimJob() {
+      return check<any>(await sb.rpc('creative_desk_claim_job')).data?.[0] ?? null;
+    },
+
+    async getJob(id) {
+      return check<any>(await sb.from(JOBS).select(JOB_COLUMNS).eq('id', id).maybeSingle()).data ?? null;
+    },
+
+    async finishJob(id, success, detail, proposalId) {
+      const res = check<any>(
+        await sb.from(JOBS).update({ status: success ? 'completed' : 'failed', detail, proposal_id: proposalId })
+          .eq('id', id).eq('status', 'running').select('id'),
+      );
+      return res.data?.length > 0;
+    },
+
+    async hasQueuedJobs() {
+      return (check<any>(await sb.from(JOBS).select('id', { count: 'exact', head: true }).eq('status', 'queued')).count ?? 0) > 0;
+    },
+
+    async listJobs() {
+      return check<any>(
+        await sb.from(JOBS).select(JOB_COLUMNS).order('requested_at', { ascending: false }).order('id').limit(20),
+      ).data ?? [];
     },
   };
 }

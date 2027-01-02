@@ -40,6 +40,47 @@ export interface DeskDetail extends DeskSummary {
   source_url: string; scope: string; note: string | null;
 }
 
+export const JOB_KINDS = ['refresh', 'cycle', 'paid', 'organic', 'draft'] as const;
+export type DeskJobKind = (typeof JOB_KINDS)[number];
+export type DeskJobStatus = 'queued' | 'running' | 'completed' | 'failed';
+export const DRAFT_FORMATS = ['square', 'portrait'] as const;
+export type DeskDraftFormat = (typeof DRAFT_FORMATS)[number];
+/** The only public search queries that can be requested. The database holds the same list. */
+export const RESEARCH_TOPICS = [
+  'accredited investors', 'real estate investing', 'private equity', 'commercial real estate',
+  'energy investing', 'capital raising', 'freight investing',
+] as const;
+export type DeskTopic = (typeof RESEARCH_TOPICS)[number];
+/** Queued plus running. Enforced in the database. */
+export const MAX_OUTSTANDING_JOBS = 5;
+
+export interface DeskJob {
+  id: string; kind: DeskJobKind; status: DeskJobStatus;
+  client_id: string | null; client: string | null; source_id: string | null; source_title: string | null;
+  format: DeskDraftFormat | null; topic: DeskTopic | null;
+  requested_by: string; requested_at: string; claimed_at: string | null; finished_at: string | null;
+  detail: string; proposal_id: string | null;
+}
+
+export type LaunchType = 'concept' | 'media_plan' | 'unstated';
+
+export function launchType(scope: string): LaunchType {
+  if (scope.startsWith('REVIEW ONLY')) return 'concept';
+  if (scope.trimStart().toUpperCase().startsWith('MEDIA PLAN')) return 'media_plan';
+  return 'unstated';
+}
+
+/** Anything not clearly concept-only needs the reviewer to acknowledge possible spend. */
+export const needsSpendAck = (scope: string) => launchType(scope) !== 'concept';
+
+/** Workstation receipt stages that mean Meta took the ad, or that it is actually delivering. */
+export function receiptMilestone(stage: string): 'accepted' | 'delivering' | null {
+  const s = stage.trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (['meta_accepted', 'accepted'].includes(s)) return 'accepted';
+  if (['delivering', 'delivery_confirmed'].includes(s)) return 'delivering';
+  return null;
+}
+
 export interface DeskEvent {
   kind: 'submitted' | 'decision' | 'receipt'; stage: string; detail: string; actor: string; created_at: string;
 }
