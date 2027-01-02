@@ -54,6 +54,7 @@ const SetterPage = lazyRetry(() => import("./pages/SetterPage"));
 const DataHealthPage = lazyRetry(() => import("./pages/DataHealthPage"));
 const AgentInfraPage = lazyRetry(() => import("./pages/AgentInfraPage"));
 const CallBridgePage = lazyRetry(() => import("./pages/CallBridgePage"));
+const CreativeDeskPage = lazyRetry(() => import("./pages/CreativeDeskPage"));
 
 function PageLoader() {
   return (
@@ -113,6 +114,7 @@ const App = () => (
             <Route path="/approvals" element={<PasswordGate><ApprovalsPage /></PasswordGate>} />
             <Route path="/approvals/history" element={<PasswordGate><ApprovalsPage /></PasswordGate>} />
             <Route path="/media-buyer" element={<PasswordGate><MediaBuyerPage /></PasswordGate>} />
+            <Route path="/creative-desk" element={<PasswordGate><CreativeDeskPage /></PasswordGate>} />
             <Route path="/lead-quality" element={<PasswordGate><LeadQualityPage /></PasswordGate>} />
             <Route path="/weekly-parity" element={<PasswordGate><WeeklyParityPage /></PasswordGate>} />
             <Route path="/huddle" element={<PasswordGate><HuddlePage /></PasswordGate>} />

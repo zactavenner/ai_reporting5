@@ -1,0 +1,331 @@
+// Request handling for `creative-desk`. Two separate callers, two separate proofs:
+//   worker_*  the owner's workstation, Ed25519 signature over the raw body + one-time nonce
+//   admin_*   a dashboard admin/owner (authorizeOperator); service_role is not a reviewer
+// A signed workstation call can never record a decision. Nothing here touches ads,
+// launches, notifications or publishing. Payloads are never logged.
+import { base64UrlDecodeBytes } from '../dashboardTokenCore.ts';
+import { DESK_STATUSES, isAllowedSourceUrl, type DeskStatus } from './contract.ts';
+import type { DeskStore, ProposalContent, ProposalRow } from './store.ts';
+
+export const WORKSTATION_PUBLIC_JWK = {
+  kty: 'OKP',
+  crv: 'Ed25519',
+  x: 'sP5-zMmqVcseEHf8zGqmKX3UsEnoqdrS7xe0vhZFKjc',
+};
+
+export const MAX_SKEW_MS = 120_000;
+export const MAX_BODY_BYTES = 1_200_000;
+export const MAX_PREVIEW_CHARS = 700_000;
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SHA256 = /^[0-9a-f]{64}$/;
+const PREVIEW = /^data:image\/jpeg;base64,[A-Za-z0-9+/]+={0,2}$/;
+const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$/;
+
+const WORKER_ACTIONS = ['worker_snapshot', 'worker_submit', 'worker_status', 'worker_receipt'];
+const ADMIN_ACTIONS = ['admin_overview', 'admin_list', 'admin_detail', 'admin_preview', 'admin_decide'];
+
+// Zod is injected so this file runs unchanged under Deno and the test runner.
+export function makeSchemas(z: any) {
+  const uuid = z.string().regex(UUID).transform((v: string) => v.toLowerCase());
+  const digest = z.string().regex(SHA256);
+  const text = (max: number) => z.string().max(max);
+  const required = (max: number) => z.string().min(1).max(max);
+  const amount = z.number().finite().min(0).nullable();
+
+  const account = z.object({
+    client_id: uuid, name: required(300), metric: text(100), window: text(200),
+    spend: amount, leads: z.number().int().min(0).nullable(), cpl: amount, prior_cpl: amount, target: amount,
+    signal: text(300), reason: text(2000), coverage: text(500),
+  });
+  const source = z.object({
+    id: required(200), kind: z.enum(['paid', 'organic']), title: required(500),
+    url: z.string().max(2000).refine(isAllowedSourceUrl, 'url_not_allowed'),
+    signal: text(500), format: text(200),
+  });
+
+  return {
+    envelope: z.object({ ts: z.number().int(), nonce: uuid }),
+    snapshot: z.object({
+      as_of: z.string().regex(ISO).refine((v: string) => !Number.isNaN(Date.parse(v)), 'invalid_time'),
+      accounts: z.array(account).max(75),
+      sources: z.array(source).max(50),
+    }),
+    submit: z.object({
+      item: z.object({
+        id: uuid, client_id: uuid, client: required(300), digest, version: z.number().int().positive().max(1_000_000),
+        headline: required(1000), primary: text(20_000), cta: text(200), disclosure: text(20_000), rationale: text(20_000),
+        source_url: z.string().max(2000).refine((v: string) => v === '' || isAllowedSourceUrl(v), 'url_not_allowed'),
+        format: text(500), preview: z.string().max(MAX_PREVIEW_CHARS).regex(PREVIEW), scope: text(5000),
+      }),
+    }),
+    status: z.object({ ids: z.array(uuid).max(100) }),
+    receipt: z.object({ id: uuid, digest, stage: required(80), detail: text(2000) }),
+    list: z.object({
+      status: z.enum(DESK_STATUSES).default('pending'),
+      client_id: uuid.nullable().optional(),
+      offset: z.number().int().min(0).max(100_000).default(0),
+      limit: z.number().int().min(1).max(50).default(25),
+    }),
+    one: z.object({ id: uuid }),
+    preview: z.object({ id: uuid, digest }),
+    decide: z.object({
+      id: uuid, digest, decision: z.enum(['approved', 'changes', 'rejected']),
+      note: z.string().trim().max(2000).default(''),
+    }).refine((v: any) => v.decision === 'approved' || v.note.length > 0, { message: 'note_required', path: ['note'] }),
+  };
+}
+
+export async function verifyDeskSignature(
+  raw: Uint8Array,
+  signature: string | null,
+  publicJwk: { kty: string; crv: string; x: string },
+): Promise<boolean> {
+  if (!signature || !/^[A-Za-z0-9_-]{86}$/.test(signature)) return false;
+  try {
+    const key = await crypto.subtle.importKey('jwk', { ...publicJwk }, { name: 'Ed25519' }, false, ['verify']);
+    return await crypto.subtle.verify({ name: 'Ed25519' }, key, base64UrlDecodeBytes(signature) as BufferSource, raw as BufferSource);
+  } catch {
+    return false;
+  }
+}
+
+/** Receipt stages that place or lift a workstation hold. */
+export function holdEffect(stage: string): 'hold' | 'release' | null {
+  const s = stage.trim().toLowerCase();
+  if (['hold', 'held', 'on_hold'].includes(s)) return 'hold';
+  if (['release', 'released', 'hold_released', 'unhold'].includes(s)) return 'release';
+  return null;
+}
+
+/** Why a proposal cannot be approved right now, or null. */
+export function holdReason(holdText: string | null, clientStatus: string | null | undefined): string | null {
+  if (holdText) return holdText;
+  const s = String(clientStatus ?? '').toLowerCase();
+  if (s === 'paused' || s === 'on_hold') return 'This client is paused in Reporting';
+  return null;
+}
+
+async function readLimited(req: Request): Promise<Uint8Array | null> {
+  if (Number(req.headers.get('content-length') ?? 0) > MAX_BODY_BYTES) return null;
+  const reader = req.body?.getReader();
+  if (!reader) return new Uint8Array();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > MAX_BODY_BYTES) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(size);
+  let at = 0;
+  for (const c of chunks) {
+    out.set(c, at);
+    at += c.byteLength;
+  }
+  return out;
+}
+
+/** The parts of authorizeOperator's result this desk relies on. */
+export type DeskAuth =
+  | { ok: true; via: string; userId: string | null; memberId?: string; memberName?: string }
+  | { ok: false; status: number; error: string };
+
+export interface DeskDeps {
+  store: DeskStore;
+  schemas: ReturnType<typeof makeSchemas>;
+  authorize: (req: Request) => Promise<DeskAuth>;
+  publicJwk: { kty: string; crv: string; x: string };
+  cors: Record<string, string>;
+  now?: () => number;
+}
+
+const CONTENT_KEYS: Array<keyof ProposalContent> = [
+  'client_id', 'client', 'digest', 'version', 'headline', 'primary', 'cta', 'disclosure',
+  'rationale', 'source_url', 'format', 'preview', 'scope',
+];
+
+export function createDeskHandler(deps: DeskDeps) {
+  const { store, schemas } = deps;
+  const now = deps.now ?? Date.now;
+  const reply = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { ...deps.cors, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+    });
+  const ok = (body: Record<string, unknown> = {}) => reply({ ok: true, ...body });
+  const fail = (error: string, status: number) => reply({ ok: false, error }, status);
+  const invalid = (result: any) => {
+    const issue = result.error?.issues?.[0];
+    return fail(`invalid_request: ${issue?.path?.join('.') || 'body'}`, 400);
+  };
+
+  const summary = (p: ProposalRow, clientStatus: string | null | undefined) => ({
+    id: p.id, client_id: p.client_id, client: p.client, digest: p.digest, version: p.version,
+    headline: p.headline, format: p.format, status: p.status, submitted_at: p.submitted_at,
+    reviewer: p.reviewer, reviewed_at: p.reviewed_at,
+    // A hold only matters while the creative can still be approved, or to warn about an approved one.
+    hold: p.status === 'pending' || p.status === 'approved' ? holdReason(p.hold_reason, clientStatus) : null,
+  });
+
+  async function worker(action: string, body: any, raw: Uint8Array, req: Request): Promise<Response> {
+    if (!(await verifyDeskSignature(raw, req.headers.get('x-desk-signature'), deps.publicJwk))) {
+      return fail('invalid_signature', 401);
+    }
+    const envelope = schemas.envelope.safeParse(body);
+    if (!envelope.success) return invalid(envelope);
+    if (Math.abs(now() - envelope.data.ts) > MAX_SKEW_MS) return fail('stale_timestamp', 401);
+    if (!WORKER_ACTIONS.includes(action)) return fail('unknown_action', 400);
+    // The nonce is claimed before any effect, so a replayed request does nothing.
+    if (!(await store.useNonce(envelope.data.nonce, action))) return fail('replayed_nonce', 409);
+    await store.heartbeat(action);
+
+    if (action === 'worker_snapshot') {
+      const parsed = schemas.snapshot.safeParse(body);
+      if (!parsed.success) return invalid(parsed);
+      if (Date.parse(parsed.data.as_of) > now() + 5 * 60_000) return fail('as_of_in_future', 400);
+      return ok(await store.saveSnapshot(parsed.data));
+    }
+
+    if (action === 'worker_submit') {
+      const parsed = schemas.submit.safeParse(body);
+      if (!parsed.success) return invalid(parsed);
+      const item = parsed.data.item;
+      let existing = await store.getProposal(item.id, true);
+      if (!existing) {
+        if (await store.insertProposal(item)) return ok({ id: item.id, digest: item.digest, status: 'pending' });
+        existing = await store.getProposal(item.id, true);
+      }
+      if (!existing) return fail('internal_error', 500);
+      if (existing.digest !== item.digest) return fail('digest_conflict', 409);
+      if (CONTENT_KEYS.some((k) => existing![k] !== item[k])) return fail('content_conflict', 409);
+      return ok({ id: existing.id, digest: existing.digest, status: existing.status });
+    }
+
+    if (action === 'worker_status') {
+      const parsed = schemas.status.safeParse(body);
+      if (!parsed.success) return invalid(parsed);
+      const rows = parsed.data.ids.length ? await store.getStatuses(parsed.data.ids) : [];
+      return ok({
+        items: rows.map((r) => ({
+          id: r.id, client_id: r.client_id, digest: r.digest, status: r.status,
+          reviewer: r.reviewer, reviewed_at: r.reviewed_at, note: r.note,
+        })),
+      });
+    }
+
+    const parsed = schemas.receipt.safeParse(body);
+    if (!parsed.success) return invalid(parsed);
+    const { id, digest, stage, detail } = parsed.data;
+    const existing = await store.getProposal(id);
+    if (!existing) return fail('not_found', 404);
+    if (existing.digest !== digest) return fail('digest_conflict', 409);
+    await store.appendReceipt(id, stage, detail, holdEffect(stage));
+    return ok();
+  }
+
+  async function admin(action: string, body: any, req: Request): Promise<Response> {
+    const auth = await deps.authorize(req);
+    if (auth.ok === false) return fail(auth.error, auth.status);
+    // A reviewer is a person: a real dashboard member or an allowlisted user.
+    if (auth.via === 'service_role' || !(auth.memberId || auth.userId)) return fail('operator_identity_required', 403);
+    if (!ADMIN_ACTIONS.includes(action)) return fail('unknown_action', 400);
+
+    if (action === 'admin_overview') return ok(await store.overview());
+
+    if (action === 'admin_list') {
+      const parsed = schemas.list.safeParse(body);
+      if (!parsed.success) return invalid(parsed);
+      const page = await store.list(parsed.data as { status: DeskStatus; client_id?: string | null; offset: number; limit: number });
+      const statuses = await store.clientStatuses(page.rows.map((r) => r.client_id));
+      return ok({
+        items: page.rows.map((r) => summary(r, statuses[r.client_id])),
+        total: page.total, counts: page.counts, clients: page.clients,
+      });
+    }
+
+    if (action === 'admin_detail') {
+      const parsed = schemas.one.safeParse(body);
+      if (!parsed.success) return invalid(parsed);
+      const p = await store.getProposal(parsed.data.id);
+      if (!p) return fail('not_found', 404);
+      const statuses = await store.clientStatuses([p.client_id]);
+      return ok({
+        item: {
+          ...summary(p, statuses[p.client_id]),
+          primary: p.primary, cta: p.cta, disclosure: p.disclosure, rationale: p.rationale,
+          source_url: p.source_url, scope: p.scope, note: p.note,
+        },
+        events: await store.events(p.id),
+      });
+    }
+
+    if (action === 'admin_preview') {
+      const parsed = schemas.preview.safeParse(body);
+      if (!parsed.success) return invalid(parsed);
+      const p = await store.getProposal(parsed.data.id, true);
+      if (!p) return fail('not_found', 404);
+      if (p.digest !== parsed.data.digest) return fail('digest_conflict', 409);
+      return ok({ id: p.id, digest: p.digest, preview: p.preview });
+    }
+
+    const parsed = schemas.decide.safeParse(body);
+    if (!parsed.success) return invalid(parsed);
+    const { id, digest, decision, note } = parsed.data;
+    const current = await store.getProposal(id);
+    if (!current) return fail('not_found', 404);
+    if (current.digest !== digest) return fail('digest_conflict', 409);
+    if (current.status !== 'pending') return fail('already_decided', 409);
+    if (decision === 'approved') {
+      const statuses = await store.clientStatuses([current.client_id]);
+      if (holdReason(current.hold_reason, statuses[current.client_id])) return fail('on_hold', 409);
+    }
+    const decided = await store.decide({
+      id, digest, decision, note: note || null,
+      reviewer: auth.memberName || `operator ${auth.userId}`,
+      reviewerId: auth.memberId || auth.userId!,
+    });
+    if (!decided) {
+      // Lost a race: someone else decided, or a hold arrived, after the read above.
+      const latest = await store.getProposal(id);
+      return fail(latest?.status === 'pending' ? 'on_hold' : 'already_decided', 409);
+    }
+    return ok({
+      id: decided.id, digest: decided.digest, status: decided.status,
+      reviewer: decided.reviewer, reviewed_at: decided.reviewed_at, note: decided.note,
+    });
+  }
+
+  return async function handle(req: Request): Promise<Response> {
+    if (req.method === 'OPTIONS') return new Response('ok', { headers: deps.cors });
+    if (req.method !== 'POST') return fail('method_not_allowed', 405);
+    let action = '';
+    try {
+      const raw = await readLimited(req);
+      if (!raw) return fail('payload_too_large', 413);
+      let body: any;
+      try {
+        body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw));
+      } catch {
+        return fail('invalid_json', 400);
+      }
+      if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.action !== 'string') {
+        return fail('invalid_request', 400);
+      }
+      action = body.action;
+      if (action.startsWith('worker_')) return await worker(action, body, raw, req);
+      if (action.startsWith('admin_')) return await admin(action, body, req);
+      return fail('unknown_action', 400);
+    } catch (error) {
+      const known = [...WORKER_ACTIONS, ...ADMIN_ACTIONS].includes(action) ? action : 'unknown';
+      // Only the database error code: messages can echo row values.
+      console.error('creative-desk failed', known, (error as { code?: string })?.code ?? 'error');
+      return fail('internal_error', 500);
+    }
+  };
+}

@@ -1,0 +1,225 @@
+import { useState, type ReactNode } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { format } from 'date-fns';
+import { toast } from 'sonner';
+import { Check, ExternalLink, Link2, Loader2, PauseCircle, Pencil, ShieldAlert, X } from 'lucide-react';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
+import { Textarea } from '@/components/ui/textarea';
+import {
+  DESK_KEY, DESK_REFRESH_MS, STATUS_LABEL, DeskError, deskRetry, isAllowedSourceUrl,
+  type DeskCall, type DeskDecision, type DeskDetail, type DeskEvent, type DeskStatus,
+} from '@/lib/creativeDesk';
+
+export const statusTone: Record<DeskStatus, string> = {
+  pending: 'border-border bg-secondary text-secondary-foreground',
+  approved: 'border-primary/30 bg-primary/10 text-primary',
+  changes: 'border-warning/40 bg-warning/10 text-foreground',
+  rejected: 'border-destructive/30 bg-destructive/10 text-destructive',
+};
+
+export const stamp = (iso: string | null) => (iso ? format(new Date(iso), 'MMM d, yyyy · h:mm a') : '—');
+
+const DECISION_ERRORS: Record<string, string> = {
+  already_decided: 'This version was already decided. The latest decision is shown.',
+  on_hold: 'This creative is on hold and cannot be approved.',
+  digest_conflict: 'The version on screen no longer matches. Reopen it and review again.',
+};
+
+function eventTitle(e: DeskEvent) {
+  if (e.kind === 'submitted') return 'Submitted for review';
+  if (e.kind === 'decision') return e.stage === 'changes' ? 'Changes requested' : STATUS_LABEL[e.stage as DeskStatus] ?? e.stage;
+  return `Workstation update: ${e.stage}`;
+}
+
+function Field({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div className="border-b border-border/60 py-3 last:border-0">
+      <dt className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">{label}</dt>
+      <dd className="mt-1 whitespace-pre-wrap break-words text-sm leading-relaxed">{children}</dd>
+    </div>
+  );
+}
+
+const orDash = (v: string) => v || <span className="text-muted-foreground">Not provided</span>;
+
+function DecisionPanel({ item, call, imageReady }: { item: DeskDetail; call: DeskCall; imageReady: boolean }) {
+  const qc = useQueryClient();
+  const [reviewed, setReviewed] = useState(false);
+  const [note, setNote] = useState('');
+  const decide = useMutation({
+    mutationFn: (decision: DeskDecision) =>
+      call('admin_decide', { id: item.id, digest: item.digest, decision, note: note.trim() }),
+    onSuccess: (_, decision) => toast.success(decision === 'approved' ? 'Creative approved' : decision === 'changes' ? 'Changes requested' : 'Creative rejected'),
+    onError: (error: DeskError) => toast.error(DECISION_ERRORS[error.message] ?? 'The decision was not saved. Try again.'),
+    onSettled: () => qc.invalidateQueries({ queryKey: [DESK_KEY] }),
+  });
+  const busy = decide.isPending;
+  const noted = note.trim().length > 0;
+
+  return (
+    <section aria-label="Your decision" className="rounded-2xl border border-border bg-card p-4">
+      <label className="flex cursor-pointer items-start gap-3 text-sm">
+        <Checkbox className="mt-0.5" checked={reviewed} disabled={!imageReady} onCheckedChange={(v) => setReviewed(v === true)} />
+        <span>
+          I reviewed <strong>version {item.version}</strong> for {item.client}: the image, all text and the disclosure.
+        </span>
+      </label>
+      <Textarea
+        className="mt-3 min-h-[72px] bg-background"
+        placeholder="Note — required to request changes or reject"
+        aria-label="Review note"
+        maxLength={2000}
+        value={note}
+        onChange={(e) => setNote(e.target.value)}
+      />
+      <div className="mt-3 flex flex-col gap-2 sm:flex-row">
+        <Button className="h-11 flex-1" disabled={busy || !reviewed || !imageReady || !!item.hold} onClick={() => decide.mutate('approved')}>
+          {busy ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Check className="mr-2 h-4 w-4" />}
+          Approve this version
+        </Button>
+        <Button variant="outline" className="h-11" disabled={busy || !noted} onClick={() => decide.mutate('changes')}>
+          <Pencil className="mr-2 h-4 w-4" /> Request changes
+        </Button>
+        <Button variant="outline" className="h-11 text-destructive hover:text-destructive" disabled={busy || !noted} onClick={() => decide.mutate('rejected')}>
+          <X className="mr-2 h-4 w-4" /> Reject
+        </Button>
+      </div>
+      <p className="mt-2 text-xs text-muted-foreground">Decisions are final for this version.</p>
+    </section>
+  );
+}
+
+export function ReviewDetail({ id, call }: { id: string; call: DeskCall }) {
+  const [loadedImage, setLoadedImage] = useState('');
+  const detail = useQuery({
+    queryKey: [DESK_KEY, 'detail', id],
+    queryFn: () => call('admin_detail', { id }),
+    refetchInterval: DESK_REFRESH_MS,
+    retry: deskRetry,
+  });
+  const digest = detail.data?.item.digest;
+  const preview = useQuery({
+    queryKey: [DESK_KEY, 'preview', id, digest],
+    queryFn: () => call('admin_preview', { id, digest }),
+    enabled: !!digest,
+    staleTime: Infinity,
+    retry: deskRetry,
+  });
+
+  if (!detail.data) {
+    if (detail.isError) {
+      const missing = (detail.error as DeskError).status === 404;
+      return (
+        <div className="rounded-2xl border border-border p-8 text-center text-sm text-muted-foreground">
+          {missing ? 'No proposal exists at this link.' : 'This proposal could not be loaded.'}
+          {!missing && <Button variant="outline" size="sm" className="ml-3" onClick={() => detail.refetch()}>Retry</Button>}
+        </div>
+      );
+    }
+    return <div className="flex justify-center p-16"><Loader2 className="h-6 w-6 animate-spin text-muted-foreground" aria-label="Loading proposal" /></div>;
+  }
+
+  const { item, events } = detail.data;
+  const image = preview.data?.preview;
+  const version = `${item.id}:${item.digest}`;
+
+  return (
+    <article className="space-y-4" aria-label={`Proposal for ${item.client}`}>
+      <header className="flex flex-wrap items-start justify-between gap-2">
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="text-lg font-semibold tracking-tight">{item.client}</h2>
+            <Badge variant="outline" className={statusTone[item.status]}>{STATUS_LABEL[item.status]}</Badge>
+          </div>
+          <p className="text-xs text-muted-foreground">
+            Version {item.version} · Fingerprint <span className="font-mono">{item.digest.slice(0, 12)}</span> · Sent {stamp(item.submitted_at)}
+          </p>
+        </div>
+        <Button
+          variant="ghost" size="sm"
+          onClick={() => navigator.clipboard.writeText(`${window.location.origin}/creative-desk?id=${item.id}`)
+            .then(() => toast.success('Link copied'), () => toast.error('Could not copy the link'))}
+        >
+          <Link2 className="mr-2 h-4 w-4" /> Copy link
+        </Button>
+      </header>
+
+      {item.hold && (
+        <div role="alert" className="flex gap-3 rounded-2xl border border-warning/50 bg-warning/10 p-3 text-sm">
+          <PauseCircle className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
+          <div><strong>On hold.</strong> {item.hold}. {item.status === 'pending' ? 'Approval is blocked.' : 'Do not launch while held.'}</div>
+        </div>
+      )}
+      <div className="flex gap-3 rounded-2xl border border-border bg-secondary/60 p-3 text-xs leading-relaxed text-muted-foreground">
+        <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
+        <p>
+          A review here does not authorize spend. Launching also needs the owner's separate, exact, pre-authorized media plan
+          on the connected workstation.
+        </p>
+      </div>
+
+      <div className="grid items-start gap-4 xl:grid-cols-2">
+        <figure className="flex min-h-[220px] items-center justify-center rounded-2xl border border-border bg-muted p-2">
+          {image ? (
+            <img
+              src={image}
+              alt={`Creative preview: ${item.headline}`}
+              className="h-auto max-h-[80vh] w-auto max-w-full rounded-lg object-contain"
+              onLoad={() => setLoadedImage(version)}
+              onError={() => setLoadedImage('')}
+            />
+          ) : preview.isError ? (
+            <div className="text-center text-sm text-muted-foreground">
+              Preview could not be loaded.
+              <Button variant="outline" size="sm" className="ml-2" onClick={() => preview.refetch()}>Retry</Button>
+            </div>
+          ) : (
+            <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" aria-label="Loading preview" />
+          )}
+        </figure>
+        <dl className="rounded-2xl border border-border bg-card px-4">
+          <Field label="Headline"><span className="text-base font-semibold">{item.headline}</span></Field>
+          <Field label="Primary text">{orDash(item.primary)}</Field>
+          <Field label="Call to action">{orDash(item.cta)}</Field>
+          <Field label="Disclosure">{orDash(item.disclosure)}</Field>
+          <Field label="Rationale">{orDash(item.rationale)}</Field>
+          <Field label="Origin">
+            {!item.source_url ? 'No external source link' : isAllowedSourceUrl(item.source_url) ? (
+              <a href={item.source_url} target="_blank" rel="noopener noreferrer" className="inline-flex items-start gap-1 break-all text-primary underline-offset-2 hover:underline">
+                {item.source_url} <ExternalLink className="mt-1 h-3 w-3 shrink-0" />
+              </a>
+            ) : item.source_url}
+          </Field>
+          <Field label="Placement">{orDash(item.format)}</Field>
+          <Field label="Launch scope">{orDash(item.scope)}</Field>
+        </dl>
+      </div>
+
+      {item.status === 'pending' ? (
+        <DecisionPanel key={version} item={item} call={call} imageReady={loadedImage === version} />
+      ) : (
+        <section aria-label="Decision" className="rounded-2xl border border-border bg-card p-4 text-sm">
+          <p className="font-semibold">
+            {item.status === 'changes' ? 'Changes requested' : STATUS_LABEL[item.status]} by {item.reviewer} · {stamp(item.reviewed_at)}
+          </p>
+          {item.note && <p className="mt-1 whitespace-pre-wrap break-words text-muted-foreground">{item.note}</p>}
+        </section>
+      )}
+
+      <section aria-label="History" className="rounded-2xl border border-border bg-card p-4">
+        <h3 className="text-sm font-semibold">History</h3>
+        <ol className="mt-2 space-y-3">
+          {events.map((e, i) => (
+            <li key={`${e.created_at}-${i}`} className="border-l-2 border-border pl-3 text-sm">
+              <p className="font-medium">{eventTitle(e)}</p>
+              <p className="text-xs text-muted-foreground">{e.actor === 'workstation' ? 'Workstation' : e.actor} · {stamp(e.created_at)}</p>
+              {e.detail && <p className="mt-0.5 whitespace-pre-wrap break-words text-muted-foreground">{e.detail}</p>}
+            </li>
+          ))}
+        </ol>
+      </section>
+    </article>
+  );
+}

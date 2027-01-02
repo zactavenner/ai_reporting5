@@ -12039,6 +12039,181 @@ export type Database = {
           },
         ]
       }
+      creative_desk_events: {
+        Row: {
+          actor: string
+          created_at: string
+          detail: string
+          id: number
+          kind: string
+          proposal_id: string
+          stage: string
+        }
+        ComputedFields: never
+        Insert: {
+          actor: string
+          created_at?: string
+          detail?: string
+          id?: never
+          kind: string
+          proposal_id: string
+          stage?: string
+        }
+        Update: {
+          actor?: string
+          created_at?: string
+          detail?: string
+          id?: never
+          kind?: string
+          proposal_id?: string
+          stage?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "creative_desk_events_proposal_id_fkey"
+            columns: ["proposal_id"]
+            isOneToOne: false
+            referencedRelation: "creative_desk_proposals"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      creative_desk_nonces: {
+        Row: {
+          action: string
+          nonce: string
+          received_at: string
+        }
+        ComputedFields: never
+        Insert: {
+          action: string
+          nonce: string
+          received_at?: string
+        }
+        Update: {
+          action?: string
+          nonce?: string
+          received_at?: string
+        }
+        Relationships: []
+      }
+      creative_desk_proposals: {
+        Row: {
+          client: string
+          client_id: string
+          cta: string
+          digest: string
+          disclosure: string
+          format: string
+          headline: string
+          hold_reason: string | null
+          id: string
+          note: string | null
+          preview: string
+          primary_text: string
+          rationale: string
+          reviewed_at: string | null
+          reviewer: string | null
+          reviewer_id: string | null
+          scope: string
+          source_url: string
+          status: string
+          submitted_at: string
+          version: number
+        }
+        ComputedFields: never
+        Insert: {
+          client: string
+          client_id: string
+          cta: string
+          digest: string
+          disclosure: string
+          format: string
+          headline: string
+          hold_reason?: string | null
+          id: string
+          note?: string | null
+          preview: string
+          primary_text: string
+          rationale: string
+          reviewed_at?: string | null
+          reviewer?: string | null
+          reviewer_id?: string | null
+          scope: string
+          source_url?: string
+          status?: string
+          submitted_at?: string
+          version: number
+        }
+        Update: {
+          client?: string
+          client_id?: string
+          cta?: string
+          digest?: string
+          disclosure?: string
+          format?: string
+          headline?: string
+          hold_reason?: string | null
+          id?: string
+          note?: string | null
+          preview?: string
+          primary_text?: string
+          rationale?: string
+          reviewed_at?: string | null
+          reviewer?: string | null
+          reviewer_id?: string | null
+          scope?: string
+          source_url?: string
+          status?: string
+          submitted_at?: string
+          version?: number
+        }
+        Relationships: []
+      }
+      creative_desk_snapshot: {
+        Row: {
+          accounts: NonNullable<Json>
+          as_of: string
+          id: number
+          received_at: string
+          sources: NonNullable<Json>
+        }
+        ComputedFields: never
+        Insert: {
+          accounts: NonNullable<Json>
+          as_of: string
+          id?: number
+          received_at?: string
+          sources: NonNullable<Json>
+        }
+        Update: {
+          accounts?: NonNullable<Json>
+          as_of?: string
+          id?: number
+          received_at?: string
+          sources?: NonNullable<Json>
+        }
+        Relationships: []
+      }
+      creative_desk_worker: {
+        Row: {
+          id: number
+          last_action: string | null
+          last_contact_at: string
+        }
+        ComputedFields: never
+        Insert: {
+          id?: number
+          last_action?: string | null
+          last_contact_at?: string
+        }
+        Update: {
+          id?: number
+          last_action?: string | null
+          last_contact_at?: string
+        }
+        Relationships: []
+      }
       creative_drive_uploads: {
         Row: {
           client_id: string

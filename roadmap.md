@@ -1,3 +1,9 @@
+# Creative Desk (Jan 2)
+- [x] Private review page /creative-desk, creative-desk function and isolated creative_desk_* tables; frontend not published.
+- [ ] Waiting on owner approval: close the sign-in weakness (agency_members is publicly writable; verify-password accepts a hardcoded password), which weakens every admin-only page including Creative Desk.
+- [ ] Waiting on the workstation (built separately): first signed contact against the live function.
+- [ ] Owner to confirm: paused clients and workstation "hold" updates block approval.
+
 # Composio for Meta reporting (Dec 28)
 - [x] Composio-first reading for daily spend, health, backfill, audit and dashboard ad syncs; saved access as per-account fallback; tests (118 passing).
 - [x] Lock the old Composio bridge to administrators.

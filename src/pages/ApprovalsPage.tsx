@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { supabase } from '@/integrations/supabase/client';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -269,7 +269,10 @@ export default function ApprovalsPage() {
               <p className="text-xs text-muted-foreground">Agent proposals awaiting your call</p>
             </div>
           </div>
-          <Badge variant="outline" className="text-[10px]">{rows.filter(r => r.status === 'pending').length} pending</Badge>
+          <div className="flex items-center gap-2">
+            <Button asChild variant="outline" size="sm"><Link to="/creative-desk">Creative Desk</Link></Button>
+            <Badge variant="outline" className="text-[10px]">{rows.filter(r => r.status === 'pending').length} pending</Badge>
+          </div>
         </div>
 
         <Tabs value={tab} onValueChange={(v) => setTab(v as any)}>

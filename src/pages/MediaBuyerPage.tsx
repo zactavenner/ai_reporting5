@@ -7,7 +7,7 @@ import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { toast } from "sonner";
 import { Loader2, TrendingUp, RefreshCw, Wrench } from "lucide-react";
-import { useSearchParams } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { useClients } from "@/hooks/useClients";
 
 import ReactMarkdown from "react-markdown";
@@ -140,7 +140,8 @@ export default function MediaBuyerPage() {
             changes an ad, a budget or a schedule.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
+          <Button asChild variant="outline"><Link to="/creative-desk">Creative Desk</Link></Button>
           <Select value={clientId} onValueChange={setClientId}>
             <SelectTrigger className="w-[280px]"><SelectValue placeholder="Choose a client" /></SelectTrigger>
             <SelectContent>{clientOptions.map((c) => <SelectItem key={c.id} value={c.id}>{c.name}</SelectItem>)}</SelectContent>

@@ -1,0 +1,166 @@
+// Database access for Creative Desk. Only creative_desk_* tables are written;
+// `clients` is read (id, status) so a paused client cannot be approved.
+import type { DeskAccount, DeskDecision, DeskEvent, DeskSource, DeskStatus } from './contract.ts';
+
+export interface ProposalContent {
+  id: string; client_id: string; client: string; digest: string; version: number;
+  headline: string; primary: string; cta: string; disclosure: string; rationale: string;
+  source_url: string; format: string; preview: string; scope: string;
+}
+
+export interface ProposalRow extends Omit<ProposalContent, 'preview'> {
+  preview?: string;
+  status: DeskStatus; reviewer: string | null; reviewed_at: string | null; note: string | null;
+  hold_reason: string | null; submitted_at: string;
+}
+
+export interface DeskStore {
+  useNonce(nonce: string, action: string): Promise<boolean>;
+  heartbeat(action: string): Promise<void>;
+  saveSnapshot(s: { as_of: string; accounts: DeskAccount[]; sources: DeskSource[] }): Promise<{ applied: boolean; as_of: string }>;
+  getProposal(id: string, withPreview?: boolean): Promise<ProposalRow | null>;
+  /** False when the id already exists. */
+  insertProposal(item: ProposalContent): Promise<boolean>;
+  getStatuses(ids: string[]): Promise<ProposalRow[]>;
+  appendReceipt(id: string, stage: string, detail: string, hold: 'hold' | 'release' | null): Promise<void>;
+  overview(): Promise<Record<string, unknown>>;
+  list(f: { status: DeskStatus; client_id?: string | null; offset: number; limit: number }): Promise<{
+    rows: ProposalRow[]; total: number; counts: Record<DeskStatus, number>; clients: Array<{ client_id: string; client: string }>;
+  }>;
+  events(id: string): Promise<DeskEvent[]>;
+  clientStatuses(ids: string[]): Promise<Record<string, string | null>>;
+  /** Atomic: changes a row only while it is still pending with this digest (and unheld, for approval). */
+  decide(d: { id: string; digest: string; decision: DeskDecision; note: string | null; reviewer: string; reviewerId: string }): Promise<ProposalRow | null>;
+}
+
+const PROPOSALS = 'creative_desk_proposals';
+const COLUMNS =
+  'id,client_id,client,digest,version,headline,primary:primary_text,cta,disclosure,rationale,source_url,format,scope,status,reviewer,reviewed_at,note,hold_reason,submitted_at';
+
+function check<T extends { error: any }>(result: T): T {
+  if (result.error) throw result.error;
+  return result;
+}
+
+export function createSupabaseStore(sb: any): DeskStore {
+  return {
+    async useNonce(nonce, action) {
+      // Nonces older than an hour are useless: the 120s clock check already rejects them.
+      check(await sb.from('creative_desk_nonces').delete().lt('received_at', new Date(Date.now() - 3600_000).toISOString()));
+      const { error } = await sb.from('creative_desk_nonces').insert({ nonce, action });
+      if (error?.code === '23505') return false;
+      if (error) throw error;
+      return true;
+    },
+
+    async heartbeat(action) {
+      check(await sb.from('creative_desk_worker').upsert({ id: 1, last_action: action }, { onConflict: 'id' }));
+    },
+
+    async saveSnapshot({ as_of, accounts, sources }) {
+      const row = { as_of, accounts, sources };
+      const replace = async () =>
+        check<any>(await sb.from('creative_desk_snapshot').update(row).eq('id', 1).lte('as_of', as_of).select('as_of')).data?.length > 0;
+      if (await replace()) return { applied: true, as_of };
+      const first = check<any>(
+        await sb.from('creative_desk_snapshot').upsert({ id: 1, ...row }, { onConflict: 'id', ignoreDuplicates: true }).select('as_of'),
+      );
+      if (first.data?.length || (await replace())) return { applied: true, as_of };
+      const current = check<any>(await sb.from('creative_desk_snapshot').select('as_of').eq('id', 1).single());
+      return { applied: false, as_of: current.data.as_of };
+    },
+
+    async getProposal(id, withPreview = false) {
+      const res = check<any>(
+        await sb.from(PROPOSALS).select(withPreview ? `${COLUMNS},preview` : COLUMNS).eq('id', id).maybeSingle(),
+      );
+      return res.data ?? null;
+    },
+
+    async insertProposal({ primary, ...item }) {
+      const { error } = await sb.from(PROPOSALS).insert({ ...item, primary_text: primary });
+      if (error?.code === '23505') return false;
+      if (error) throw error;
+      return true;
+    },
+
+    async getStatuses(ids) {
+      return check<any>(await sb.from(PROPOSALS).select('id,client_id,digest,status,reviewer,reviewed_at,note').in('id', ids)).data ?? [];
+    },
+
+    async appendReceipt(id, stage, detail, hold) {
+      const setHold = async (hold_reason: string | null) =>
+        check(await sb.from(PROPOSALS).update({ hold_reason }).eq('id', id));
+      // Order fails safe: place a hold before logging it, log a release before lifting it.
+      if (hold === 'hold') await setHold(detail.trim() || 'Held by the workstation');
+      check(await sb.from('creative_desk_events').insert({ proposal_id: id, kind: 'receipt', stage, detail, actor: 'workstation' }));
+      if (hold === 'release') await setHold(null);
+    },
+
+    async overview() {
+      const snapshot = check<any>(
+        await sb.from('creative_desk_snapshot').select('as_of,received_at,accounts,sources').eq('id', 1).maybeSingle(),
+      );
+      const worker = check<any>(await sb.from('creative_desk_worker').select('last_contact_at').eq('id', 1).maybeSingle());
+      return {
+        snapshot: snapshot.data ?? null,
+        last_contact_at: worker.data?.last_contact_at ?? null,
+        server_time: new Date().toISOString(),
+      };
+    },
+
+    async list({ status, client_id, offset, limit }) {
+      const scoped = (q: any) => (client_id ? q.eq('client_id', client_id) : q);
+      const counts = {} as Record<DeskStatus, number>;
+      await Promise.all(
+        (['pending', 'approved', 'changes', 'rejected'] as DeskStatus[]).map(async (s) => {
+          counts[s] = check<any>(await scoped(sb.from(PROPOSALS).select('id', { count: 'exact', head: true }).eq('status', s))).count ?? 0;
+        }),
+      );
+      const rows = offset >= counts[status]
+        ? []
+        : check<any>(
+            await scoped(sb.from(PROPOSALS).select(COLUMNS).eq('status', status))
+              .order('submitted_at', { ascending: false }).order('id').range(offset, offset + limit - 1),
+          ).data ?? [];
+
+      const clients = new Map<string, string>();
+      for (let from = 0; from < 20_000;) {
+        const batch = check<any>(
+          await sb.from(PROPOSALS).select('client_id,client').order('submitted_at', { ascending: false }).order('id').range(from, from + 999),
+        ).data ?? [];
+        if (!batch.length) break;
+        for (const r of batch) if (!clients.has(r.client_id)) clients.set(r.client_id, r.client);
+        from += batch.length;
+      }
+      return {
+        rows,
+        total: counts[status],
+        counts,
+        clients: [...clients].map(([id, client]) => ({ client_id: id, client })).sort((a, b) => a.client.localeCompare(b.client)),
+      };
+    },
+
+    async events(id) {
+      const res = check<any>(
+        await sb.from('creative_desk_events').select('kind,stage,detail,actor,created_at').eq('proposal_id', id)
+          .order('id', { ascending: false }).limit(100),
+      );
+      return res.data ?? [];
+    },
+
+    async clientStatuses(ids) {
+      if (!ids.length) return {};
+      const res = check<any>(await sb.from('clients').select('id,status').in('id', [...new Set(ids)]));
+      return Object.fromEntries((res.data ?? []).map((c: any) => [c.id, c.status]));
+    },
+
+    async decide({ id, digest, decision, note, reviewer, reviewerId }) {
+      let q = sb.from(PROPOSALS).update({ status: decision, note, reviewer, reviewer_id: reviewerId })
+        .eq('id', id).eq('digest', digest).eq('status', 'pending');
+      if (decision === 'approved') q = q.is('hold_reason', null);
+      const res = check<any>(await q.select(COLUMNS));
+      return res.data?.[0] ?? null;
+    },
+  };
+}
