@@ -1,7 +1,8 @@
 # Creative Desk (Jan 2)
 - [x] Private review page /creative-desk, creative-desk function and isolated creative_desk_* tables; frontend not published.
 - [ ] Waiting on owner approval: close the sign-in weakness (agency_members is publicly writable; verify-password accepts a hardcoded password), which weakens every admin-only page including Creative Desk.
-- [ ] Waiting on the workstation (built separately): first signed contact against the live function.
+- [x] Workstation made its first signed status check against the live function (Jan 2, 07:18 UTC).
+- [ ] Waiting on the workstation: first real snapshot and creative submission.
 - [ ] Owner to confirm: paused clients and workstation "hold" updates block approval.
 
 # Composio for Meta reporting (Dec 28)
